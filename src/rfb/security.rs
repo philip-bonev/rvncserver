@@ -503,13 +503,16 @@ fn write_auth_result(
     Ok(())
 }
 
+/// Compare two byte slices without branching on their contents or their
+/// lengths: the loop always runs over the longer input and out-of-range bytes
+/// contribute zero, so neither the content nor the length of a credential can
+/// be inferred from early exits.
 fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (left, right) in left.iter().zip(right) {
-        difference |= left ^ right;
+    let mut difference = (left.len() ^ right.len()) as u64;
+    for index in 0..left.len().max(right.len()) {
+        let left_byte = left.get(index).copied().unwrap_or(0);
+        let right_byte = right.get(index).copied().unwrap_or(0);
+        difference |= u64::from(left_byte ^ right_byte);
     }
     difference == 0
 }
@@ -547,6 +550,12 @@ mod tests {
         assert!(constant_time_equal(b"credential", b"credential"));
         assert!(!constant_time_equal(b"credential", b"credentiaL"));
         assert!(!constant_time_equal(b"short", b"longer"));
+        // Length differences never compare equal, not even when the shorter
+        // input matches a zero-padded prefix of the longer one.
+        assert!(constant_time_equal(b"", b""));
+        assert!(!constant_time_equal(b"", b"\0"));
+        assert!(!constant_time_equal(b"ab", b"ab\0"));
+        assert!(!constant_time_equal(b"ab\0", b"ab"));
     }
 
     #[test]
