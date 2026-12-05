@@ -264,6 +264,52 @@ Do not invent a custom authentication protocol.
 
 If the required security functionality would introduce a new dependency, obtain explicit approval before adding it.
 
+### Reviewing Changes for Vulnerabilities
+
+Every change to network-facing code must be reviewed for the vulnerability
+classes below, whether it fixes a bug or adds a feature. Fixes must address
+the root cause, not only the observed symptom. The same review applies to
+refactorings: a safe invariant spread across functions can silently disappear
+when code moves.
+
+- **Untrusted input bounds.** Anything sized or shaped by client-controlled
+  values must be bounded before memory is allocated or work starts: message
+  lengths, rectangle counts, encoding counts, credential lengths. A small
+  message must never force unbounded allocation, copying, compression, or
+  logging.
+- **Amplification.** Operations where a small request causes large work or a
+  large response — full-frame encoding, clipboard broadcast, portal calls —
+  must be paced or rate-limited per client so a loop of cheap requests cannot
+  saturate CPU, memory, or bandwidth.
+- **Slow and stalled peers.** Every read of untrusted input needs a deadline
+  or progress requirement. A peer that sends partial or trickled messages
+  must not hold a connection, thread, or slot indefinitely, and
+  unauthenticated peers must never consume capacity reserved for established
+  clients.
+- **Memory safety.** Classic buffer overflows are prevented by safe Rust,
+  but their analogues remain: unchecked indexing, slices built from
+  untrusted offsets or lengths, and allocations sized by untrusted values.
+  Validate before indexing and prefer bounds-checked access for anything
+  derived from the network.
+- **Integer and geometry arithmetic.** Arithmetic on untrusted values must
+  be checked or saturating and must never panic or wrap. This applies even
+  where upstream code "should" already have validated the values.
+- **Panics.** Malformed input must produce errors, never panics, `unwrap`,
+  `expect`, or `unreachable`. A panic in a worker thread is a bug even when
+  the process survives it.
+- **Resource lifetimes.** Threads, sockets, queues, and per-client buffers
+  must be bounded in number and size and released on every exit path,
+  including errors and panics. When a safety or timekeeping mechanism cannot
+  be initialized, fail closed instead of continuing without it.
+- **Secrets.** Do not log or echo credentials, keys, or typed values, and
+  zeroize secret buffers on every exit path, including error paths.
+
+When a change touches RFB message handling, authentication, clipboard, or
+input injection, add tests that exercise hostile input: malformed and
+oversized messages, partial or trickled messages, rapid repeated requests,
+and disconnections mid-message. Document newly discovered limitations or
+unhandled hostile cases in the README.
+
 ## 9. Performance and Resource Management
 
 The application should be efficient without premature optimization.
@@ -330,6 +376,10 @@ Test argument parsing, validation, protocol serialization, pixel-format conversi
 Test RFB handshake handling, message parsing, framebuffer updates, and malformed input.
 
 Test partial reads, partial writes, and disconnects.
+
+Test hostile input: oversized and out-of-range values, trickled or stalled
+messages, rapid repeated requests, and over-budget rates. See
+[Reviewing Changes for Vulnerabilities](#reviewing-changes-for-vulnerabilities).
 
 ### Integration Tests
 
@@ -480,6 +530,9 @@ A change is complete when:
 - It meets the stated requirements.
 - It follows the project's dependency policy.
 - It handles expected failures correctly.
+- Changes to network-facing code have been checked against the vulnerability
+  classes in [Reviewing Changes for Vulnerabilities](#reviewing-changes-for-vulnerabilities)
+  and carry hostile-input tests where that section requires them.
 - Relevant tests pass.
 - Formatting and compilation checks pass where applicable.
 - Documentation is updated when behavior or configuration changes.
