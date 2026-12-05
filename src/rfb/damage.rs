@@ -90,10 +90,10 @@ pub(super) fn subtract_damage(pending: &mut Vec<DamageRect>, served: DamageRect)
             continue;
         };
 
-        let rect_right = rect.x + rect.width;
-        let rect_bottom = rect.y + rect.height;
-        let overlap_right = overlap.x + overlap.width;
-        let overlap_bottom = overlap.y + overlap.height;
+        let rect_right = rect.x.saturating_add(rect.width);
+        let rect_bottom = rect.y.saturating_add(rect.height);
+        let overlap_right = overlap.x.saturating_add(overlap.width);
+        let overlap_bottom = overlap.y.saturating_add(overlap.height);
 
         if overlap.y > rect.y {
             remainder.push(DamageRect {
@@ -135,14 +135,17 @@ pub(super) fn subtract_damage(pending: &mut Vec<DamageRect>, served: DamageRect)
 fn intersection(left: DamageRect, right: DamageRect) -> Option<DamageRect> {
     let x = left.x.max(right.x);
     let y = left.y.max(right.y);
+    // Capture-side damage is untrusted geometry: saturating edges clamp
+    // rectangles that overflow the type to their visible part instead of
+    // dropping them, and can never panic or wrap.
     let right_edge = left
         .x
-        .checked_add(left.width)?
-        .min(right.x.checked_add(right.width)?);
+        .saturating_add(left.width)
+        .min(right.x.saturating_add(right.width));
     let bottom_edge = left
         .y
-        .checked_add(left.height)?
-        .min(right.y.checked_add(right.height)?);
+        .saturating_add(left.height)
+        .min(right.y.saturating_add(right.height));
     if x >= right_edge || y >= bottom_edge {
         return None;
     }
@@ -164,8 +167,16 @@ fn merge_rectangles(rectangles: &mut Vec<DamageRect>) {
                 let right = rectangles.remove(other);
                 let x = left.x.min(right.x);
                 let y = left.y.min(right.y);
-                let right_edge = (left.x + left.width).max(right.x + right.width);
-                let bottom_edge = (left.y + left.height).max(right.y + right.height);
+                // Saturating edges: rectangle geometry is untrusted and the
+                // arithmetic must never panic or wrap.
+                let right_edge = left
+                    .x
+                    .saturating_add(left.width)
+                    .max(right.x.saturating_add(right.width));
+                let bottom_edge = left
+                    .y
+                    .saturating_add(left.height)
+                    .max(right.y.saturating_add(right.height));
                 rectangles[index] = DamageRect {
                     x,
                     y,
@@ -184,6 +195,79 @@ fn merge_rectangles(rectangles: &mut Vec<DamageRect>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damage_math_clamps_untrusted_geometry() {
+        // Capture-side damage is untrusted geometry: edges that overflow the
+        // type are clamped to their visible part instead of being dropped,
+        // and no arithmetic may panic or wrap (debug builds panic on
+        // overflow).
+        let mut pending = Vec::new();
+        accumulate_damage(
+            &mut pending,
+            FrameDamage::Regions(vec![DamageRect {
+                x: 1,
+                y: 1,
+                width: u32::MAX,
+                height: u32::MAX,
+            }]),
+            4,
+            4,
+        );
+        assert_eq!(
+            pending,
+            vec![DamageRect {
+                x: 1,
+                y: 1,
+                width: 3,
+                height: 3
+            }]
+        );
+
+        // Overlapping merges and subtraction survive extreme edges.
+        let mut extreme = vec![
+            DamageRect {
+                x: u32::MAX - 4,
+                y: 0,
+                width: 4,
+                height: 1,
+            },
+            DamageRect {
+                x: u32::MAX - 2,
+                y: 0,
+                width: 4,
+                height: 1,
+            },
+        ];
+        merge_rectangles(&mut extreme);
+        assert_eq!(
+            extreme,
+            vec![DamageRect {
+                x: u32::MAX - 4,
+                y: 0,
+                width: 4,
+                height: 1,
+            }]
+        );
+        subtract_damage(
+            &mut extreme,
+            DamageRect {
+                x: u32::MAX - 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        );
+        assert_eq!(
+            extreme,
+            vec![DamageRect {
+                x: u32::MAX - 4,
+                y: 0,
+                width: 3,
+                height: 1,
+            }]
+        );
+    }
 
     #[test]
     fn damage_helpers_clip_merge_and_preserve_unserved_regions() {
