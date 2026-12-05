@@ -339,7 +339,9 @@ This captures one normalized frame and writes it as a binary PPM file.
   during security negotiation. Only clients that completed authentication
   and initialization count toward `max_clients`; connections still
   handshaking are bounded separately (at most 16 in total, at most 4 per
-  address).
+  address). Rejections are explained off the accept loop, so a flood of
+  rejected connections cannot stall new ones; once four rejections run at
+  once, later ones are closed without the failure notice.
 - Clients idle for longer than `--client-timeout` (default 300 seconds, 0
   disables) are disconnected. Idle means no client messages and no pending
   update request, so quiet viewers of a static screen are kept. Dead peers

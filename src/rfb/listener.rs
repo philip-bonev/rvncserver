@@ -39,6 +39,11 @@ const MAX_PENDING_HANDSHAKES: usize = 16;
 /// cannot occupy the whole handshake budget.
 const MAX_PENDING_PER_PEER: usize = 4;
 
+/// Bound on concurrent rejection threads. The rejection handshake waits for
+/// the client's version string, so it must run off the accept loop; the bound
+/// keeps a connection flood from spawning unbounded threads.
+const MAX_REJECT_THREADS: usize = 4;
+
 /// Start the RFB listener thread.
 ///
 /// The listener is put into non-blocking mode so shutdown can be observed
@@ -216,6 +221,58 @@ impl Drop for ClientConnectionGuard<'_> {
 /// Warn when a connecting client would start from a stale framebuffer.
 const STALE_FRAMEBUFFER_WARNING: Duration = Duration::from_secs(5);
 
+/// Releases a rejection thread slot when the rejection handshake ends.
+struct RejectSlot(Arc<AtomicUsize>);
+
+impl RejectSlot {
+    /// Acquire one of the `MAX_REJECT_THREADS` rejection slots.
+    fn try_acquire(busy: &Arc<AtomicUsize>) -> Option<Self> {
+        if busy.fetch_add(1, Ordering::AcqRel) >= MAX_REJECT_THREADS {
+            busy.fetch_sub(1, Ordering::AcqRel);
+            None
+        } else {
+            Some(Self(Arc::clone(busy)))
+        }
+    }
+}
+
+impl Drop for RejectSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Explain a rejection to the client without stalling the accept loop.
+///
+/// The rejection handshake waits for the client's version string, so running
+/// it inline would let a stream of rejected connections stop `accept`. When
+/// every rejection slot is busy the connection is closed without the
+/// protocol-level notice.
+fn spawn_reject(
+    stream: TcpStream,
+    address: std::net::SocketAddr,
+    reason: &'static str,
+    shutdown: &Arc<AtomicBool>,
+    busy: &Arc<AtomicUsize>,
+) {
+    let Some(slot) = RejectSlot::try_acquire(busy) else {
+        crate::timestamped_log!(
+            "rfb: closing rejected connection from {address} without a notice: {reason}"
+        );
+        return;
+    };
+    let shutdown = Arc::clone(shutdown);
+    let spawned = thread::Builder::new()
+        .name("rfb-reject".to_string())
+        .spawn(move || {
+            let _slot = slot;
+            crate::rfb::reject_client(stream, address, reason, &shutdown);
+        });
+    if let Err(error) = spawned {
+        crate::timestamped_log!("rfb: could not explain the rejection to {address}: {error}");
+    }
+}
+
 fn run_listener(
     listener: TcpListener,
     store: Arc<FrameStore>,
@@ -227,6 +284,7 @@ fn run_listener(
     let counts = Arc::new(ClientCounts::default());
     let peers = Arc::new(HandshakePeers::default());
     let auth_limiter = Arc::new(AuthLimiter::new());
+    let reject_busy = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::new();
 
     while !shutdown.load(Ordering::Acquire) {
@@ -245,7 +303,7 @@ fn run_listener(
                     counts.reserve_handshake(&peers, address.ip(), config.max_clients)
                 {
                     crate::timestamped_log!("rfb: rejecting client from {address}: {reason}");
-                    crate::rfb::reject_client(stream, address, reason, &shutdown);
+                    spawn_reject(stream, address, reason, &shutdown, &reject_busy);
                     continue;
                 }
                 let connection =
@@ -697,6 +755,74 @@ mod tests {
         drop(connection);
         assert_eq!(counts.handshaking.load(Ordering::Acquire), 0);
         assert!(peers.reserve(peer), "the per-peer slot must be released");
+    }
+
+    #[test]
+    fn rejection_slots_are_bounded() {
+        let busy = Arc::new(AtomicUsize::new(0));
+        let slots: Vec<_> = (0..MAX_REJECT_THREADS)
+            .map(|_| RejectSlot::try_acquire(&busy).expect("slot must be available"))
+            .collect();
+        assert_eq!(busy.load(Ordering::Acquire), MAX_REJECT_THREADS);
+        assert!(
+            RejectSlot::try_acquire(&busy).is_none(),
+            "the rejection bound must hold"
+        );
+        drop(slots);
+        assert!(
+            RejectSlot::try_acquire(&busy).is_some(),
+            "rejected slots must be released"
+        );
+    }
+
+    #[test]
+    fn stalled_rejection_does_not_block_the_listener() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let store = Arc::new(FrameStore::new());
+        store.publish(Arc::new(Frame::new(2, 2, vec![0; 16]).unwrap()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (clipboard_tx, _) = tokio::sync::broadcast::channel(1);
+        let listener_thread = spawn(
+            listener,
+            Arc::clone(&store),
+            test_rfb_config(10),
+            Arc::clone(&shutdown),
+            None,
+            clipboard_tx,
+        )
+        .unwrap();
+
+        // Fill the per-peer handshake budget so further connections are
+        // rejected.
+        let mut stalled = Vec::new();
+        for _ in 0..MAX_PENDING_PER_PEER {
+            stalled.push(TcpStream::connect(address).unwrap());
+        }
+
+        // A rejected client that never sends its version keeps one rejection
+        // busy for the whole rejection deadline.
+        let silent = TcpStream::connect(address).unwrap();
+
+        // The next rejected client must still be answered promptly: the
+        // rejection handshake runs off the accept loop.
+        let mut rejected = TcpStream::connect(address).unwrap();
+        rejected
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let started = Instant::now();
+        read_rejection(&mut rejected, "too many connections from this address");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "the rejection took {:?}; the accept loop must not wait for other rejections",
+            started.elapsed()
+        );
+
+        drop(stalled);
+        drop(silent);
+        drop(rejected);
+        shutdown.store(true, Ordering::Release);
+        listener_thread.join().unwrap();
     }
 
     #[test]
