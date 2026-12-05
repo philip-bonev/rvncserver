@@ -324,10 +324,19 @@ fn run_listener(
                     match spawn_handshake_watchdog(&stream, address, config.handshake_timeout) {
                         Ok((done_tx, handle)) => (Some(done_tx), Some(handle)),
                         Err(error) => {
+                            // Fail closed: without the watchdog a stalled
+                            // handshake would hold its slot until shutdown.
                             crate::timestamped_log!(
                                 "rfb: could not start handshake timeout: {error}"
                             );
-                            (None, None)
+                            spawn_reject(
+                                stream,
+                                address,
+                                "the server cannot accept this connection right now",
+                                &shutdown,
+                                &reject_busy,
+                            );
+                            continue;
                         }
                     };
 
