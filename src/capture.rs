@@ -546,12 +546,6 @@ impl CaptureSession {
                 }
                 self.pointer_buttons = merge_pointer_button_mask(self.pointer_buttons, buttons);
             }
-            ClientEvent::Clipboard(data) => {
-                return Err(AppError::Capture(format!(
-                    "clipboard event must be handled by ClipboardService ({} bytes)",
-                    data.len()
-                )));
-            }
         }
         Ok(())
     }

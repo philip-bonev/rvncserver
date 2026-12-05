@@ -201,6 +201,7 @@ fn handle_client(
     config: &RfbConfig,
     shutdown: &AtomicBool,
     input_tx: Option<&tokio::sync::mpsc::Sender<ClientEvent>>,
+    remote_clipboard_tx: Option<&tokio::sync::mpsc::Sender<Vec<u8>>>,
     clipboard_rx: &mut tokio::sync::broadcast::Receiver<Vec<u8>>,
     handshake_done: Option<&listener::HandshakeCompletion>,
     auth_limiter: &AuthLimiter,
@@ -462,13 +463,13 @@ fn handle_client(
                     )));
                 }
                 if config.clipboard_enabled {
-                    let input_tx = input_tx.ok_or_else(|| {
+                    let clipboard_tx = remote_clipboard_tx.ok_or_else(|| {
                         io::Error::new(io::ErrorKind::BrokenPipe, "clipboard handler unavailable")
                     })?;
                     let mut text = vec![0u8; length as usize];
                     read_exact_interruptible(&mut message, &mut text, shutdown)?;
                     crate::timestamped_log!("rfb: received ClientCutText ({} bytes)", text.len());
-                    send_input_event(input_tx, ClientEvent::Clipboard(text), shutdown)?;
+                    send_event(clipboard_tx, text, shutdown)?;
                 } else {
                     discard_exact(&mut message, length as usize, shutdown)?;
                 }
@@ -689,7 +690,7 @@ impl<'a> ClientInputGuard<'a> {
     }
 
     fn key(&mut self, keysym: u32, pressed: bool) -> io::Result<()> {
-        send_input_event(
+        send_event(
             self.sender,
             ClientEvent::Key { keysym, pressed },
             self.shutdown,
@@ -703,7 +704,7 @@ impl<'a> ClientInputGuard<'a> {
     }
 
     fn pointer(&mut self, x: u16, y: u16, buttons: u8) -> io::Result<()> {
-        send_input_event(
+        send_event(
             self.sender,
             ClientEvent::Pointer { x, y, buttons },
             self.shutdown,
@@ -981,15 +982,15 @@ fn shutdown_error() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "server is shutting down")
 }
 
-/// Queue an input event for the portal-side handler without blocking forever.
+/// Queue a client event for the portal-side handler without blocking forever.
 ///
 /// The bounded event channel applies backpressure while the consumer is busy,
 /// but the wait must stay interruptible: on shutdown the main loop stops
 /// draining the channel, so an unconditional `blocking_send` could deadlock
 /// the client thread and the shutdown join with it.
-fn send_input_event(
-    sender: &tokio::sync::mpsc::Sender<ClientEvent>,
-    event: ClientEvent,
+fn send_event<T>(
+    sender: &tokio::sync::mpsc::Sender<T>,
+    event: T,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
     let mut event = event;
@@ -1084,6 +1085,7 @@ mod tests {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let (input_tx, mut input_rx) = tokio::sync::mpsc::channel(16);
+        let (remote_clipboard_tx, mut remote_clipboard_rx) = tokio::sync::mpsc::channel(16);
         let server_store = Arc::clone(&store);
         let server_shutdown = Arc::clone(&shutdown);
         let server = thread::spawn(move || {
@@ -1109,6 +1111,7 @@ mod tests {
                 },
                 &server_shutdown,
                 Some(&input_tx),
+                Some(&remote_clipboard_tx),
                 &mut clipboard_rx,
                 None,
                 &AuthLimiter::new(),
@@ -1208,10 +1211,7 @@ mod tests {
         cut_text.extend_from_slice(&(text.len() as u32).to_be_bytes());
         cut_text.extend_from_slice(text);
         client.write_all(&cut_text).unwrap();
-        assert_eq!(
-            input_rx.blocking_recv(),
-            Some(ClientEvent::Clipboard(text.to_vec()))
-        );
+        assert_eq!(remote_clipboard_rx.blocking_recv(), Some(text.to_vec()));
 
         // A repeated non-incremental request is paced by the full-refresh
         // rate limit instead of forcing another full-frame encode, so this
@@ -1395,6 +1395,23 @@ mod tests {
     }
 
     #[test]
+    fn queued_events_never_block_shutdown() {
+        // A full queue must not wedge the client thread: the shutdown join
+        // waits for client threads after the main loop stopped draining.
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(vec![1u8]).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            flag.store(true, Ordering::Release);
+        });
+        let error = send_event(&sender, vec![2u8], &shutdown).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        releaser.join().unwrap();
+    }
+
+    #[test]
     fn vnc_auth_accepts_rfb_33_client_handshake() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
@@ -1428,6 +1445,7 @@ mod tests {
                 &config,
                 &AtomicBool::new(false),
                 Some(&input_tx),
+                None,
                 &mut clipboard_rx,
                 None,
                 &AuthLimiter::new(),
@@ -1498,6 +1516,7 @@ mod tests {
                     authentication: None,
                 },
                 &server_shutdown,
+                None,
                 None,
                 &mut clipboard_rx,
                 None,
@@ -1589,6 +1608,7 @@ mod tests {
                 &config,
                 &server_shutdown,
                 Some(&input_tx),
+                None,
                 &mut clipboard_rx,
                 None,
                 &AuthLimiter::new(),
@@ -1689,6 +1709,7 @@ mod tests {
                 &config,
                 &server_shutdown,
                 Some(&input_tx),
+                None,
                 &mut clipboard_rx,
                 None,
                 &AuthLimiter::new(),
@@ -1765,6 +1786,7 @@ mod tests {
                 &config,
                 &server_shutdown,
                 Some(&input_tx),
+                None,
                 &mut clipboard_rx,
                 None,
                 &AuthLimiter::new(),

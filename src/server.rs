@@ -35,6 +35,10 @@ use crate::input::{ClientEvent, latin1_to_utf8, utf8_to_latin1};
 use crate::rfb;
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(20);
+/// Depth of the remote clipboard queue. Each entry can carry up to 1 MiB of
+/// cut text, so this bounds queued remote clipboard bytes to a few megabytes
+/// no matter how fast a client sends.
+const CLIPBOARD_EVENT_QUEUE: usize = 4;
 /// Warn when a connected client has seen no new captured frames for this long.
 const CAPTURE_STALL_WARNING: Duration = Duration::from_secs(10);
 /// Rate limit for the capture-stall warning.
@@ -162,8 +166,14 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
     crate::timestamped_log!("rfb: listening on {address}");
     let shutdown = Arc::new(AtomicBool::new(false));
 
-    let mut has_remote_events = config.enable_input || clipboard_enabled;
+    let mut input_events_enabled = config.enable_input;
+    let mut remote_clipboard_enabled = rfb_clipboard_enabled;
+    // Input events are tiny and bursty; remote clipboard text can be 1 MiB
+    // per message and gets its own shallow queue so queued bytes stay bounded
+    // no matter how fast a client sends cut text.
     let (client_event_tx, mut client_event_rx) = mpsc::channel::<ClientEvent>(256);
+    let (remote_clipboard_tx, mut remote_clipboard_rx) =
+        mpsc::channel::<Vec<u8>>(CLIPBOARD_EVENT_QUEUE);
     let (server_clipboard_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(4);
 
     let rfb_thread = rfb::spawn(
@@ -184,7 +194,8 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
             authentication: Some(authentication),
         },
         Arc::clone(&shutdown),
-        has_remote_events.then_some(client_event_tx),
+        config.enable_input.then_some(client_event_tx),
+        rfb_clipboard_enabled.then_some(remote_clipboard_tx),
         server_clipboard_tx.clone(),
     )
     .map_err(|error| AppError::Network(format!("failed to start RFB listener: {error}")))?;
@@ -339,11 +350,13 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
                 clipboard_service = service;
                 clipboard_events = events;
             }
-            has_remote_events = config.enable_input || rfb_clipboard_enabled;
+            input_events_enabled = config.enable_input;
+            remote_clipboard_enabled = rfb_clipboard_enabled;
             clipboard_enabled = clipboard_events.is_some();
             // Input and clipboard events queued while capture was down refer to
             // the old session; discard them instead of applying them late.
             while client_event_rx.try_recv().is_ok() {}
+            while remote_clipboard_rx.try_recv().is_ok() {}
             notify = session.frame_notify();
             capture = session;
             capture_lost = false;
@@ -354,24 +367,26 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
         tokio::select! {
             _ = notify.notified() => {}
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            event = client_event_rx.recv(), if has_remote_events => {
+            event = client_event_rx.recv(), if input_events_enabled => {
                 if let Some(event) = event {
-                    match event {
-                        ClientEvent::Clipboard(data) => {
-                            if let Some(service) = clipboard_service.as_mut() {
-                                crate::timestamped_log!("clipboard: received remote text ({} bytes)", data.len());
-                                let text = latin1_to_utf8(&data);
-                                if let Err(error) = service.set_remote_text(text).await {
-                                    crate::timestamped_log!("clipboard: could not publish remote text: {error}");
-                                }
-                            }
-                        }
-                        input_event => if let Err(error) = capture.handle_client_event(input_event).await {
-                            crate::timestamped_log!("input: portal rejected client event: {error}");
+                    if let Err(error) = capture.handle_client_event(event).await {
+                        crate::timestamped_log!("input: portal rejected client event: {error}");
+                    }
+                } else {
+                    input_events_enabled = false;
+                }
+            }
+            text = remote_clipboard_rx.recv(), if remote_clipboard_enabled => {
+                if let Some(text) = text {
+                    if let Some(service) = clipboard_service.as_mut() {
+                        crate::timestamped_log!("clipboard: received remote text ({} bytes)", text.len());
+                        let text = latin1_to_utf8(&text);
+                        if let Err(error) = service.set_remote_text(text).await {
+                            crate::timestamped_log!("clipboard: could not publish remote text: {error}");
                         }
                     }
                 } else {
-                    has_remote_events = false;
+                    remote_clipboard_enabled = false;
                 }
             }
             event = recv_clipboard_event(&mut clipboard_events), if clipboard_enabled => {

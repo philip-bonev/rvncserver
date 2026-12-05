@@ -54,6 +54,7 @@ pub fn spawn(
     config: RfbConfig,
     shutdown: Arc<AtomicBool>,
     input_tx: Option<tokio::sync::mpsc::Sender<ClientEvent>>,
+    remote_clipboard_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     clipboard_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
 ) -> io::Result<JoinHandle<()>> {
     listener.set_nonblocking(true)?;
@@ -61,7 +62,17 @@ pub fn spawn(
     let config = Arc::new(config);
     thread::Builder::new()
         .name("rfb-listener".to_string())
-        .spawn(move || run_listener(listener, store, config, shutdown, input_tx, clipboard_tx))
+        .spawn(move || {
+            run_listener(
+                listener,
+                store,
+                config,
+                shutdown,
+                input_tx,
+                remote_clipboard_tx,
+                clipboard_tx,
+            )
+        })
 }
 
 /// Connection counts, split by protocol state.
@@ -279,6 +290,7 @@ fn run_listener(
     config: Arc<RfbConfig>,
     shutdown: Arc<AtomicBool>,
     input_tx: Option<tokio::sync::mpsc::Sender<ClientEvent>>,
+    remote_clipboard_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     clipboard_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
 ) {
     let counts = Arc::new(ClientCounts::default());
@@ -324,6 +336,7 @@ fn run_listener(
                 let shutdown = Arc::clone(&shutdown);
                 let auth_limiter = Arc::clone(&auth_limiter);
                 let input_tx = input_tx.clone();
+                let remote_clipboard_tx = remote_clipboard_tx.clone();
                 let mut clipboard_rx = clipboard_tx.subscribe();
                 let worker =
                     thread::Builder::new()
@@ -349,6 +362,7 @@ fn run_listener(
                                     &config,
                                     &shutdown,
                                     input_tx.as_ref(),
+                                    remote_clipboard_tx.as_ref(),
                                     &mut clipboard_rx,
                                     Some(&completion),
                                     &auth_limiter,
@@ -545,6 +559,7 @@ mod tests {
             test_rfb_config(2),
             Arc::clone(&shutdown),
             None,
+            None,
             clipboard_tx,
         )
         .unwrap();
@@ -587,6 +602,7 @@ mod tests {
             test_rfb_config(1),
             Arc::clone(&shutdown),
             None,
+            None,
             clipboard_tx,
         )
         .unwrap();
@@ -627,6 +643,7 @@ mod tests {
             test_rfb_config(1),
             Arc::clone(&shutdown),
             None,
+            None,
             clipboard_tx,
         )
         .unwrap();
@@ -665,6 +682,7 @@ mod tests {
             Arc::clone(&store),
             test_rfb_config(10),
             Arc::clone(&shutdown),
+            None,
             None,
             clipboard_tx,
         )
@@ -788,6 +806,7 @@ mod tests {
             Arc::clone(&store),
             test_rfb_config(10),
             Arc::clone(&shutdown),
+            None,
             None,
             clipboard_tx,
         )
