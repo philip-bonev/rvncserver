@@ -273,6 +273,7 @@ fn handle_client(
         last_sequence: 0,
         pending_damage: Vec::new(),
         pending_update: None,
+        full_refresh_allowed_at: None,
         zrle_compressor: Compress::new(Compression::new(config.compression_level), true),
         zlib_compressor: Compress::new(Compression::new(config.compression_level), true),
         client_pixels: None,
@@ -1212,6 +1213,10 @@ mod tests {
             Some(ClientEvent::Clipboard(text.to_vec()))
         );
 
+        // A repeated non-incremental request is paced by the full-refresh
+        // rate limit instead of forcing another full-frame encode, so this
+        // read waits for the interval to pass.
+        let refreshed = Instant::now();
         let mut second_request = vec![3u8, 0];
         for value in [0u16, 0, 2, 2] {
             second_request.extend_from_slice(&value.to_be_bytes());
@@ -1225,6 +1230,10 @@ mod tests {
         let mut second_pixels = vec![0u8; 16];
         client.read_exact(&mut second_pixels).unwrap();
         assert_eq!(second_pixels, pixels);
+        assert!(
+            refreshed.elapsed() >= Duration::from_millis(500),
+            "the repeated full refresh must be paced"
+        );
 
         let incremental_request = [3u8, 1, 0, 0, 0, 0, 0, 2, 0, 2];
         client.write_all(&incremental_request).unwrap();

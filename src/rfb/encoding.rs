@@ -55,6 +55,15 @@ const MAX_SHADOW_PIXELS: usize = 4 * 1024 * 1024;
 /// Bound on the CopyRect source search across all candidate offsets.
 const MAX_OFFSET_VISITS: usize = 200_000;
 
+/// Minimum interval between full (non-incremental) refreshes per client.
+///
+/// A non-incremental request re-encodes its whole rectangle regardless of
+/// damage, so ten bytes of request can force tens of megabytes of encoding
+/// and egress in a loop. The first refresh of a session and the refresh after
+/// a desktop resize are never delayed; every later one waits for this
+/// interval and stays queued until then.
+const FULL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
 const ENCODING_RAW: i32 = 0;
 
 pub(super) const ENCODING_HEXTILE: i32 = 5;
@@ -80,13 +89,29 @@ impl Encoding {
     }
 }
 
+/// An outstanding framebuffer update request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingUpdate {
+    /// Requested rectangle within the session framebuffer.
+    pub(super) rect: DamageRect,
+    /// Whether the client asked for the full content of the rectangle (a
+    /// non-incremental request) instead of accumulated damage only.
+    pub(super) full: bool,
+}
+
 pub(super) struct ClientUpdateState {
     pub(super) encoding: Encoding,
     pub(super) copy_rect_enabled: bool,
     pub(super) pixel_format: PixelFormat,
     pub(super) last_sequence: u64,
     pub(super) pending_damage: Vec<DamageRect>,
-    pub(super) pending_update: Option<DamageRect>,
+    /// Outstanding client request, if any. Full requests may wait for
+    /// [`FULL_REFRESH_INTERVAL`] before being served.
+    pub(super) pending_update: Option<PendingUpdate>,
+    /// Earliest instant at which the next full refresh may be served; `None`
+    /// allows one immediately. Cleared when the framebuffer is invalidated
+    /// by a desktop resize, which only the compositor can cause.
+    pub(super) full_refresh_allowed_at: Option<Instant>,
     pub(super) zrle_compressor: Compress,
     pub(super) zlib_compressor: Compress,
     pub(super) client_pixels: Option<Vec<[u8; 4]>>,
@@ -219,52 +244,86 @@ pub(super) fn handle_update_request(
     state.cursor_snapshot = store.cursor_snapshot();
 
     if !incremental {
-        let changes = match store.changes_since(state.last_sequence) {
-            Some(changes) => changes,
-            None => match store.latest() {
-                Some((sequence, frame)) => crate::framebuffer::FrameChanges {
-                    sequence,
-                    frame,
-                    damage: FrameDamage::Regions(Vec::new()),
-                },
-                None => match wait_for_frame(store, 0, INITIAL_FRAME_TIMEOUT, shutdown)? {
-                    Some(changes) => changes,
-                    None => return send_empty_update(stream, shutdown),
-                },
-            },
-        };
-        if sync_session_size(stream, state, &changes.frame, shutdown)? {
-            // The DesktopSize update answered this request; the client asks
-            // again for the content of its new framebuffer.
+        if state
+            .full_refresh_allowed_at
+            .is_some_and(|allowed| Instant::now() < allowed)
+        {
+            // Too soon for another full refresh: the queued request is served
+            // when FULL_REFRESH_INTERVAL allows, and the client waits for it
+            // as it would for damage on an incremental request.
+            state.pending_update = Some(PendingUpdate {
+                rect: requested,
+                full: true,
+            });
             return Ok(());
         }
-        accumulate_damage(
-            &mut state.pending_damage,
-            changes.damage,
-            changes.frame.width,
-            changes.frame.height,
-        );
-        state.last_sequence = changes.sequence;
-
-        let updates = vec![requested];
-        send_update(stream, &changes.frame, &updates, state, shutdown)?;
-        subtract_damage(&mut state.pending_damage, requested);
-        if embed_cursor(state) {
-            // The full requested region was redrawn, so any embedded cursor
-            // within it is up to date.
-            state.drawn_cursor = state
-                .cursor_snapshot
-                .shape
-                .as_deref()
-                .zip(state.cursor_snapshot.position)
-                .and_then(|(shape, position)| cursor_rect(shape, position, width, height))
-                .map(|rect| (rect, state.cursor_snapshot.shape_sequence));
-        }
-        return Ok(());
+        return service_full_refresh(stream, store, state, requested, shutdown);
     }
 
-    state.pending_update = Some(requested);
+    state.pending_update = Some(PendingUpdate {
+        rect: requested,
+        full: false,
+    });
     service_pending_update(stream, store, state, shutdown)
+}
+
+/// Serve a non-incremental request: the full content of `requested`.
+///
+/// The full-refresh rate limit is armed before encoding so back-to-back
+/// requests are paced by the encode time as well. [`sync_session_size`] clears
+/// the limit again when the framebuffer changed and the client re-requests.
+fn service_full_refresh(
+    stream: &mut (impl Read + Write),
+    store: &FrameStore,
+    state: &mut ClientUpdateState,
+    requested: DamageRect,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    state.full_refresh_allowed_at = Some(Instant::now() + FULL_REFRESH_INTERVAL);
+
+    let changes = match store.changes_since(state.last_sequence) {
+        Some(changes) => changes,
+        None => match store.latest() {
+            Some((sequence, frame)) => crate::framebuffer::FrameChanges {
+                sequence,
+                frame,
+                damage: FrameDamage::Regions(Vec::new()),
+            },
+            None => match wait_for_frame(store, 0, INITIAL_FRAME_TIMEOUT, shutdown)? {
+                Some(changes) => changes,
+                None => return send_empty_update(stream, shutdown),
+            },
+        },
+    };
+    if sync_session_size(stream, state, &changes.frame, shutdown)? {
+        // The DesktopSize update answered this request; the client asks
+        // again for the content of its new framebuffer.
+        return Ok(());
+    }
+    accumulate_damage(
+        &mut state.pending_damage,
+        changes.damage,
+        changes.frame.width,
+        changes.frame.height,
+    );
+    state.last_sequence = changes.sequence;
+
+    let updates = vec![requested];
+    send_update(stream, &changes.frame, &updates, state, shutdown)?;
+    subtract_damage(&mut state.pending_damage, requested);
+    let (width, height) = state.session_size;
+    if embed_cursor(state) {
+        // The full requested region was redrawn, so any embedded cursor
+        // within it is up to date.
+        state.drawn_cursor = state
+            .cursor_snapshot
+            .shape
+            .as_deref()
+            .zip(state.cursor_snapshot.position)
+            .and_then(|(shape, position)| cursor_rect(shape, position, width, height))
+            .map(|rect| (rect, state.cursor_snapshot.shape_sequence));
+    }
+    Ok(())
 }
 
 pub(super) fn service_pending_update(
@@ -275,10 +334,23 @@ pub(super) fn service_pending_update(
 ) -> io::Result<()> {
     let (width, height) = state.session_size;
     state.cursor_snapshot = store.cursor_snapshot();
-    let requested = match state.pending_update {
-        Some(requested) => requested,
+    let pending = match state.pending_update {
+        Some(pending) => pending,
         None => return Ok(()),
     };
+    if pending.full {
+        if state
+            .full_refresh_allowed_at
+            .is_some_and(|allowed| Instant::now() < allowed)
+        {
+            // The rate limit allows this refresh shortly; the main loop calls
+            // again on every poll interval.
+            return Ok(());
+        }
+        state.pending_update = None;
+        return service_full_refresh(stream, store, state, pending.rect, shutdown);
+    }
+    let requested = pending.rect;
 
     let changed_frame = if let Some(changes) = store.changes_since(state.last_sequence) {
         if sync_session_size(stream, state, &changes.frame, shutdown)? {
@@ -426,6 +498,11 @@ pub(super) fn sync_session_size(
     state.client_pixels = None;
     state.pending_damage.clear();
     state.drawn_cursor = None;
+    // The new framebuffer invalidates any queued request rectangle, and the
+    // client's follow-up refresh must not be delayed: only the compositor can
+    // cause a resize, so the rate limit resets with it.
+    state.pending_update = None;
+    state.full_refresh_allowed_at = None;
     Ok(true)
 }
 
@@ -1140,6 +1217,7 @@ pub(crate) fn test_update_state(encoding: Encoding, copy_rect_enabled: bool) -> 
         last_sequence: 0,
         pending_damage: Vec::new(),
         pending_update: None,
+        full_refresh_allowed_at: None,
         zrle_compressor: Compress::new(Compression::default(), true),
         zlib_compressor: Compress::new(Compression::default(), true),
         client_pixels: None,
@@ -1178,6 +1256,119 @@ mod tests {
         let shutdown = AtomicBool::new(true);
         let error = wait_for_frame(&store, 0, Duration::from_secs(1), &shutdown).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
+
+    /// Feeds scripted request bytes to the handlers and records their output.
+    struct Duplex {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Duplex {
+        fn new(request: Vec<u8>) -> Self {
+            Self {
+                input: Cursor::new(request),
+                output: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for Duplex {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buffer)
+        }
+    }
+
+    impl Write for Duplex {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A non-incremental framebuffer update request for one rectangle.
+    fn full_request(x: u16, y: u16, width: u16, height: u16) -> Vec<u8> {
+        let mut request = vec![0u8];
+        for value in [x, y, width, height] {
+            request.extend_from_slice(&value.to_be_bytes());
+        }
+        request
+    }
+
+    #[test]
+    fn full_refresh_requests_are_rate_limited() {
+        let store = FrameStore::new();
+        store.publish(Arc::new(Frame::new(1, 1, vec![0, 0, 0, 255]).unwrap()));
+        let shutdown = AtomicBool::new(false);
+        let mut state = test_update_state(Encoding::Raw, false);
+
+        // The first full refresh of a session is served immediately.
+        let mut stream = Duplex::new(full_request(0, 0, 1, 1));
+        handle_update_request(&mut stream, &store, &mut state, &shutdown).unwrap();
+        assert!(
+            !stream.output.is_empty(),
+            "the first full refresh must be served"
+        );
+        assert!(state.full_refresh_allowed_at.is_some());
+
+        // One right away must not force another full-frame encode; it is
+        // queued instead.
+        let mut stream = Duplex::new(full_request(0, 0, 1, 1));
+        handle_update_request(&mut stream, &store, &mut state, &shutdown).unwrap();
+        assert!(
+            stream.output.is_empty(),
+            "the repeated full refresh must wait for the rate limit"
+        );
+        let pending = state.pending_update.expect("the request must stay queued");
+        assert!(pending.full, "the queued request must be a full refresh");
+
+        // The queued refresh is served once the interval allows it.
+        state.full_refresh_allowed_at = Some(Instant::now());
+        let mut stream = Duplex::new(Vec::new());
+        service_pending_update(&mut stream, &store, &mut state, &shutdown).unwrap();
+        assert!(
+            !stream.output.is_empty(),
+            "the queued full refresh must be served"
+        );
+        assert!(state.pending_update.is_none());
+    }
+
+    #[test]
+    fn full_refresh_after_a_desktop_resize_is_not_delayed() {
+        let store = FrameStore::new();
+        store.publish(Arc::new(Frame::new(1, 1, vec![0, 0, 0, 255]).unwrap()));
+        let shutdown = AtomicBool::new(false);
+        let mut state = test_update_state(Encoding::Raw, false);
+        state.desktop_size_enabled = true;
+        state.full_refresh_allowed_at = Some(Instant::now() + Duration::from_secs(60));
+
+        // The compositor resizes the desktop while a standing incremental
+        // request is outstanding: the size announcement answers it and resets
+        // the rate limit.
+        store.publish(Arc::new(Frame::new(2, 2, vec![0; 16]).unwrap()));
+        let mut incremental = vec![1u8];
+        for value in [0u16, 0, 1, 1] {
+            incremental.extend_from_slice(&value.to_be_bytes());
+        }
+        let mut stream = Duplex::new(incremental);
+        handle_update_request(&mut stream, &store, &mut state, &shutdown).unwrap();
+        assert_eq!(state.session_size, (2, 2));
+        assert!(
+            state.full_refresh_allowed_at.is_none(),
+            "a desktop resize must reset the rate limit"
+        );
+
+        // The client's follow-up refresh for the new size is served at once.
+        let mut stream = Duplex::new(full_request(0, 0, 2, 2));
+        handle_update_request(&mut stream, &store, &mut state, &shutdown).unwrap();
+        assert!(
+            !stream.output.is_empty(),
+            "the refresh after a desktop resize must not be delayed"
+        );
     }
 
     #[test]

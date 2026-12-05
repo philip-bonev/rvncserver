@@ -351,6 +351,10 @@ This captures one normalized frame and writes it as a binary PPM file.
   `--handshake-timeout` seconds (default 30).
 - One client message must arrive completely within 60 seconds; a client that
   stalls or trickles bytes mid-message is disconnected.
+- Full (non-incremental) refreshes are rate-limited to one per 2 seconds per
+  client; a refresh requested inside the window is queued and served when it
+  expires. The first refresh of a session and the refresh after a desktop
+  resize are never delayed.
 - With `--enable-cursor`, clients without cursor pseudo-encodings get
   the cursor composited into the image instead. CopyRect is disabled for
   such clients because the server cannot verify their composited pixels.
