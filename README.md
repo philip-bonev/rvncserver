@@ -57,7 +57,10 @@ Defaults:
 
 Raise or lower the simultaneous client limit with `--max-clients <N>` or
 `"max_clients": N` in JSON. Connections above the limit are rejected with an
-RFB failure reason.
+RFB failure reason. Only clients that completed authentication and
+initialization count toward the limit; connections still handshaking are
+bounded separately (at most 16 in total, at most 4 per address) so
+unauthenticated peers cannot occupy client slots.
 With multiple clients, clipboard text is broadcast to every client, and input
 events from all clients share the same remote desktop.
 
@@ -68,7 +71,7 @@ longer than `--client-timeout` seconds (default 300, `"client_timeout"` in
 JSON, 0 disables) are disconnected; idle means no client messages and no
 pending update request, so quiet viewers of a static screen are kept. A
 connection that does not complete authentication and initialization within
-`--handshake-timeout` seconds (default 60, `"handshake_timeout"` in JSON) is
+`--handshake-timeout` seconds (default 30, `"handshake_timeout"` in JSON) is
 closed.
 
 The portal restore token is stored in an owner-only file at
@@ -171,7 +174,7 @@ Example configuration:
   "port": 5900,
   "max_clients": 4,
   "client_timeout": 300,
-  "handshake_timeout": 60,
+  "handshake_timeout": 30,
   "compression_level": 6,
   "capture_probe": null,
   "enable_input": false,
@@ -331,14 +334,17 @@ This captures one normalized frame and writes it as a binary PPM file.
 - The RFB ClientInit shared flag is ignored; new clients never disconnect
   existing clients.
 - Connections above `max_clients` are rejected with an RFB failure reason
-  during security negotiation.
+  during security negotiation. Only clients that completed authentication
+  and initialization count toward `max_clients`; connections still
+  handshaking are bounded separately (at most 16 in total, at most 4 per
+  address).
 - Clients idle for longer than `--client-timeout` (default 300 seconds, 0
   disables) are disconnected. Idle means no client messages and no pending
   update request, so quiet viewers of a static screen are kept. Dead peers
   are also detected through TCP keepalive (60 seconds idle, then three
   probes at 10-second intervals).
 - The authentication and initialization phase times out after
-  `--handshake-timeout` seconds (default 60).
+  `--handshake-timeout` seconds (default 30).
 - With `--enable-cursor`, clients without cursor pseudo-encodings get
   the cursor composited into the image instead. CopyRect is disabled for
   such clients because the server cannot verify their composited pixels.

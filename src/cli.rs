@@ -43,7 +43,7 @@ pub const DEFAULT_MAX_CLIENTS: usize = 4;
 pub const DEFAULT_CLIENT_TIMEOUT: u64 = 300;
 
 /// Default handshake timeout in seconds.
-pub const DEFAULT_HANDSHAKE_TIMEOUT: u64 = 60;
+pub const DEFAULT_HANDSHAKE_TIMEOUT: u64 = 30;
 
 /// Default deflate compression level for Zlib and ZRLE, matching the
 /// underlying deflate library.
@@ -1031,7 +1031,7 @@ Options:
   --max-clients <N>        Maximum simultaneous RFB clients (default: 4, max: 10)
   --client-timeout <SEC>   Disconnect clients idle this long (default: 300, 0 disables)
                            Idle means no messages and no pending update request
-  --handshake-timeout <SEC> Authentication and initialization timeout (default: 60)
+  --handshake-timeout <SEC> Authentication and initialization timeout (default: 30)
   --compression-level <0-9> Zlib/ZRLE deflate level (default: 6)
                             Level 1-3 is recommended for fast local networks
   --capture-probe <PATH>   Capture one frame to a PPM file and exit

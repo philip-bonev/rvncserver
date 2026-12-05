@@ -157,7 +157,7 @@ fn handle_client(
     shutdown: &AtomicBool,
     input_tx: Option<&tokio::sync::mpsc::Sender<ClientEvent>>,
     clipboard_rx: &mut tokio::sync::broadcast::Receiver<Vec<u8>>,
-    handshake_done: Option<&std::sync::mpsc::Sender<()>>,
+    handshake_done: Option<&listener::HandshakeCompletion>,
     auth_limiter: &AuthLimiter,
 ) -> io::Result<()> {
     let mut tcp_stream = stream;
@@ -205,6 +205,14 @@ fn handle_client(
     // flag does not disconnect existing clients.
     let _shared = read_u8(&mut stream, shutdown)?;
 
+    // The session is established once the client has authenticated and sent
+    // ClientInit, so only now does it count against `max_clients`. Completing
+    // before ServerInit keeps the listener's counts accurate by the time the
+    // client can act on the session.
+    if let Some(done) = handshake_done {
+        done.complete();
+    }
+
     write_server_init(
         &mut stream,
         config.width,
@@ -212,9 +220,6 @@ fn handle_client(
         &config.name,
         shutdown,
     )?;
-    if let Some(done) = handshake_done {
-        let _ = done.send(());
-    }
 
     let mut update_state = ClientUpdateState {
         encoding: Encoding::Raw,
