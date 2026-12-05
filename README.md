@@ -72,7 +72,9 @@ JSON, 0 disables) are disconnected; idle means no client messages and no
 pending update request, so quiet viewers of a static screen are kept. A
 connection that does not complete authentication and initialization within
 `--handshake-timeout` seconds (default 30, `"handshake_timeout"` in JSON) is
-closed.
+closed. A single client message must also arrive completely within 60
+seconds, so a peer cannot hold its connection by sending one message byte by
+byte.
 
 The portal restore token is stored in an owner-only file at
 `$XDG_STATE_HOME/rvncserver/portal-restore-token` (falling back to
@@ -345,6 +347,8 @@ This captures one normalized frame and writes it as a binary PPM file.
   probes at 10-second intervals).
 - The authentication and initialization phase times out after
   `--handshake-timeout` seconds (default 30).
+- One client message must arrive completely within 60 seconds; a client that
+  stalls or trickles bytes mid-message is disconnected.
 - With `--enable-cursor`, clients without cursor pseudo-encodings get
   the cursor composited into the image instead. CopyRect is disabled for
   such clients because the server cannot verify their composited pixels.

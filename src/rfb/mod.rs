@@ -80,6 +80,15 @@ const READ_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum time a client may take to send one complete RFB message body.
+///
+/// The socket read timeout is only a poll interval and the read helpers retry
+/// forever, so without a deadline a client can hold its connection
+/// indefinitely by trickling bytes of a single message. A healthy viewer
+/// sends a message body in well under a second; 60 seconds leaves ample room
+/// for slow links, including a 1 MiB clipboard paste.
+const MESSAGE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 const INITIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 const WAIT_SLICE: Duration = Duration::from_millis(250);
@@ -144,6 +153,42 @@ impl Write for ClientStream {
             Self::Plain(stream) => stream.flush(),
             Self::Tls(stream) => stream.flush(),
         }
+    }
+}
+
+/// Read/write passthrough that fails reads once its deadline passes.
+///
+/// Message bodies are read through this wrapper so a client cannot hold its
+/// connection by trickling bytes: the socket read timeout is only a poll
+/// interval, and the read helpers would otherwise retry forever.
+struct DeadlineStream<'a, S> {
+    inner: &'a mut S,
+    deadline: Instant,
+}
+
+impl<'a, S> DeadlineStream<'a, S> {
+    fn new(inner: &'a mut S, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+}
+
+impl<S: Read> Read for DeadlineStream<'_, S> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.deadline {
+            // The kind is deliberately not one the read helpers retry.
+            return Err(io::Error::other("client did not send its message in time"));
+        }
+        self.inner.read(buffer)
+    }
+}
+
+impl<S: Write> Write for DeadlineStream<'_, S> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.inner.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -279,9 +324,12 @@ fn handle_client(
             continue;
         };
         last_client_message = Instant::now();
+        // Everything after the message-type byte must arrive within
+        // MESSAGE_READ_TIMEOUT, however slowly the client trickles it.
+        let mut message = DeadlineStream::new(&mut stream, Instant::now() + MESSAGE_READ_TIMEOUT);
         match message_type {
             0 => {
-                update_state.pixel_format = handle_set_pixel_format(&mut stream, shutdown)?;
+                update_state.pixel_format = handle_set_pixel_format(&mut message, shutdown)?;
                 update_state.client_pixels = None;
                 update_state.sent_cursor_shape_sequence = 0;
                 crate::timestamped_log!(
@@ -303,7 +351,7 @@ fn handle_client(
             }
             2 => {
                 let preferences =
-                    handle_set_encodings(&mut stream, config.encodings.as_deref(), shutdown)?;
+                    handle_set_encodings(&mut message, config.encodings.as_deref(), shutdown)?;
                 update_state.encoding = preferences.preferred;
                 if preferences.rich_cursor && !update_state.rich_cursor_enabled {
                     update_state.sent_cursor_shape_sequence = 0;
@@ -339,13 +387,13 @@ fn handle_client(
                 );
             }
             3 => {
-                handle_update_request(&mut stream, store, &mut update_state, shutdown)?;
+                handle_update_request(&mut message, store, &mut update_state, shutdown)?;
             }
             4 => {
-                let down = read_u8(&mut stream, shutdown)? != 0;
+                let down = read_u8(&mut message, shutdown)? != 0;
                 let mut padding = [0u8; 2];
-                read_exact_interruptible(&mut stream, &mut padding, shutdown)?;
-                let keysym = read_u32(&mut stream, shutdown)?;
+                read_exact_interruptible(&mut message, &mut padding, shutdown)?;
+                let keysym = read_u32(&mut message, shutdown)?;
                 // Avoid logging keysyms or typed values. Keyboard events are
                 // summarized at a bounded rate so typing cannot flood the
                 // log; modifiers and control characters are rare and are
@@ -386,7 +434,7 @@ fn handle_client(
                 // (2) after the message-type byte — six bytes in total, with
                 // no padding field.
                 let mut event = [0u8; 5];
-                read_exact_interruptible(&mut stream, &mut event, shutdown)?;
+                read_exact_interruptible(&mut message, &mut event, shutdown)?;
                 let buttons = event[0];
                 let x = u16::from_be_bytes([event[1], event[2]]);
                 let y = u16::from_be_bytes([event[3], event[4]]);
@@ -405,8 +453,8 @@ fn handle_client(
             }
             6 => {
                 let mut padding = [0u8; 3];
-                read_exact_interruptible(&mut stream, &mut padding, shutdown)?;
-                let length = read_u32(&mut stream, shutdown)?;
+                read_exact_interruptible(&mut message, &mut padding, shutdown)?;
+                let length = read_u32(&mut message, shutdown)?;
                 if length > MAX_CUT_TEXT {
                     return Err(invalid_data(format!(
                         "client cut text length {length} exceeds the limit"
@@ -417,11 +465,11 @@ fn handle_client(
                         io::Error::new(io::ErrorKind::BrokenPipe, "clipboard handler unavailable")
                     })?;
                     let mut text = vec![0u8; length as usize];
-                    read_exact_interruptible(&mut stream, &mut text, shutdown)?;
+                    read_exact_interruptible(&mut message, &mut text, shutdown)?;
                     crate::timestamped_log!("rfb: received ClientCutText ({} bytes)", text.len());
                     send_input_event(input_tx, ClientEvent::Clipboard(text), shutdown)?;
                 } else {
-                    discard_exact(&mut stream, length as usize, shutdown)?;
+                    discard_exact(&mut message, length as usize, shutdown)?;
                 }
             }
             other => {
@@ -1284,6 +1332,57 @@ mod tests {
         assert!(parse_client_version(b"RFB 004.000\n").is_err());
         assert!(parse_client_version(b"RFB 003.00x\n").is_err());
         assert!(parse_client_version(b"NOT 003.008\n").is_err());
+    }
+
+    /// Never delivers bytes, like a client that trickles a partial message.
+    struct StalledStream;
+
+    impl Read for StalledStream {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "no bytes yet"))
+        }
+    }
+
+    impl Write for StalledStream {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn deadline_stream_passes_message_bytes_through() {
+        let shutdown = AtomicBool::new(false);
+        let mut source = io::Cursor::new(vec![1u8, 2, 3, 4]);
+        let mut message = DeadlineStream::new(&mut source, Instant::now() + Duration::from_secs(5));
+        let mut buffer = [0u8; 4];
+        read_exact_interruptible(&mut message, &mut buffer, &shutdown).unwrap();
+        assert_eq!(buffer, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn deadline_stream_stops_a_stalled_message_read() {
+        let shutdown = AtomicBool::new(false);
+        let mut stalled = StalledStream;
+        let mut message =
+            DeadlineStream::new(&mut stalled, Instant::now() + Duration::from_millis(100));
+        let started = Instant::now();
+        let mut buffer = [0u8; 4];
+        let error = read_exact_interruptible(&mut message, &mut buffer, &shutdown).unwrap_err();
+        assert!(
+            !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ),
+            "the deadline error must not be retried: {error}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "the read must wait for the deadline"
+        );
     }
 
     #[test]
