@@ -250,7 +250,8 @@ credential file, VNC mode uses the second line as the password.
 Apple's legacy DH authentication is experimental and currently not working
 with macOS Screen Sharing. It can be selected with `--auth apple-dh` or
 `"auth_mode": "apple-dh"` for testing. It requires an owner-only credential
-file with username and password on separate lines (each at most 64 bytes), and
+file with username and password on separate lines (each 1 to 64 bytes and
+without NUL bytes, which the fixed-width wire fields cannot carry), and
 advertises Apple's non-standard `RFB 003.889` version and SecurityType 30. Even
 if authentication succeeds, Apple-specific RFB messages are not fully
 implemented, so the session may disconnect. The DH/AES exchange protects only

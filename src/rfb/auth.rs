@@ -367,12 +367,25 @@ fn load_auth_credentials(path: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
             "credential file must contain exactly two lines",
         ));
     }
-    let user = bytes[..username_end].to_vec();
-    let pass = bytes[password_start..].to_vec();
+    let mut user = bytes[..username_end].to_vec();
+    let mut pass = bytes[password_start..].to_vec();
     bytes.fill(0);
     if user.is_empty() || user.len() > 64 || pass.is_empty() || pass.len() > 64 {
+        user.fill(0);
+        pass.fill(0);
         return Err(invalid_data(
             "Apple DH username and password must each be 1 to 64 bytes",
+        ));
+    }
+    // The Apple DH wire format carries credentials in fixed-width
+    // NUL-terminated fields and the comparison stops at the first NUL, so a
+    // credential containing one could never match. Reject it at startup
+    // instead of failing every authentication with no explanation.
+    if user.contains(&0) || pass.contains(&0) {
+        user.fill(0);
+        pass.fill(0);
+        return Err(invalid_data(
+            "Apple DH username and password must not contain NUL bytes",
         ));
     }
     Ok((user, pass))
@@ -514,6 +527,40 @@ mod tests {
             load_vnc_authentication(&path).err().unwrap().kind(),
             io::ErrorKind::PermissionDenied
         );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_apple_dh_credentials_with_embedded_nul_bytes() {
+        // The Apple DH comparison truncates fixed-width credential fields at
+        // the first NUL, so a credential containing one could never match and
+        // must be rejected at load time.
+        let path = std::env::temp_dir().join(format!(
+            "rvncserver-apple-dh-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, b"us\0er\nsecret\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = load_apple_dh_authentication(&path).err().unwrap();
+        assert!(
+            error.to_string().contains("NUL"),
+            "unexpected error: {error}"
+        );
+
+        std::fs::write(&path, b"user\nse\0cret\n").unwrap();
+        let error = load_apple_dh_authentication(&path).err().unwrap();
+        assert!(
+            error.to_string().contains("NUL"),
+            "unexpected error: {error}"
+        );
+
+        std::fs::write(&path, b"user\nsecret\n").unwrap();
+        assert!(matches!(
+            &load_apple_dh_authentication(&path).unwrap(),
+            AuthenticationConfig::AppleDh { username, password }
+                if username.as_slice() == b"user" && password.as_slice() == b"secret"
+        ));
         std::fs::remove_file(path).unwrap();
     }
 }
