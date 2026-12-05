@@ -333,9 +333,12 @@ This captures one normalized frame and writes it as a binary PPM file.
 - Multiple clients share one input stream and one clipboard: the most recent
   keyboard or pointer event from any client wins, and clipboard updates are
   broadcast. There is no per-client input ownership or arbitration.
-- Remote clipboard text is bounded to 1 MiB per message and at most four
-  queued messages; a client that sends more waits for queue space instead of
-  growing server memory without bound.
+- Remote clipboard text is bounded to 1 MiB per message and delivered at
+  most 16 messages (4 MiB) per client per 10 seconds; further cut text in the
+  window is discarded instead of being published and echoed to every other
+  client. Delivered messages pass through a four-deep queue, so a client that
+  sends faster than the local clipboard is updated waits for queue space
+  instead of growing server memory without bound.
 - The RFB ClientInit shared flag is ignored; new clients never disconnect
   existing clients.
 - Connections above `max_clients` are rejected with an RFB failure reason

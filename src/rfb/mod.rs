@@ -97,6 +97,15 @@ const WAIT_SLICE: Duration = Duration::from_millis(250);
 /// are never logged at unbounded rates because typing would flood the log.
 const KEY_EVENT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Window for the per-client remote clipboard rate limit.
+const CUT_TEXT_WINDOW: Duration = Duration::from_secs(10);
+
+/// Remote clipboard messages one client may deliver per [`CUT_TEXT_WINDOW`].
+const MAX_CUT_TEXT_PER_WINDOW: usize = 16;
+
+/// Remote clipboard bytes one client may deliver per [`CUT_TEXT_WINDOW`].
+const MAX_CUT_TEXT_BYTES_PER_WINDOW: usize = 4 * 1024 * 1024;
+
 /// Protocol settings and optional capability gates for an RFB listener.
 pub struct RfbConfig {
     /// Framebuffer dimensions.
@@ -294,6 +303,7 @@ fn handle_client(
     let mut received_button_mask = 0u8;
     let mut key_events: usize = 0;
     let mut key_event_report = Instant::now();
+    let mut cut_text = CutTextLimiter::new();
     let mut held_input = if config.input_enabled {
         input_tx.map(|sender| ClientInputGuard::new(sender, shutdown))
     } else {
@@ -463,6 +473,14 @@ fn handle_client(
                     )));
                 }
                 if config.clipboard_enabled {
+                    // Past the per-client budget the message is read and
+                    // discarded: the stream stays synchronized and the text
+                    // is neither published nor echoed.
+                    if !cut_text.admit(length as usize) {
+                        discard_exact(&mut message, length as usize, shutdown)?;
+                        cut_text.drop_message();
+                        continue;
+                    }
                     let clipboard_tx = remote_clipboard_tx.ok_or_else(|| {
                         io::Error::new(io::ErrorKind::BrokenPipe, "clipboard handler unavailable")
                     })?;
@@ -669,6 +687,60 @@ fn handle_set_encodings(
     read_exact_interruptible(stream, &mut encodings, shutdown)?;
 
     select_encodings_with_allowlist(&encodings, allowed)
+}
+
+/// Per-client rate limit for remote clipboard text.
+///
+/// Every accepted message is published to the local clipboard and echoed to
+/// every other client, so beyond the per-message size bound the message
+/// *rate* is an amplification vector: a client could otherwise turn a few
+/// bytes of request into a continuous stream of local and remote clipboard
+/// writes.
+struct CutTextLimiter {
+    window_start: Instant,
+    messages: usize,
+    bytes: usize,
+    dropped: usize,
+}
+
+impl CutTextLimiter {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            messages: 0,
+            bytes: 0,
+            dropped: 0,
+        }
+    }
+
+    /// Whether a message of `bytes` bytes may still be delivered this window.
+    fn admit(&mut self, bytes: usize) -> bool {
+        if self.window_start.elapsed() >= CUT_TEXT_WINDOW {
+            self.window_start = Instant::now();
+            self.messages = 0;
+            self.bytes = 0;
+            self.dropped = 0;
+        }
+        if self.messages >= MAX_CUT_TEXT_PER_WINDOW
+            || self.bytes.saturating_add(bytes) > MAX_CUT_TEXT_BYTES_PER_WINDOW
+        {
+            return false;
+        }
+        self.messages += 1;
+        self.bytes += bytes;
+        true
+    }
+
+    /// Count one dropped message; the notice is logged once per window.
+    fn drop_message(&mut self) {
+        self.dropped += 1;
+        if self.dropped == 1 {
+            crate::timestamped_log!(
+                "rfb: remote clipboard rate limit reached; dropping further cut text for {} seconds",
+                CUT_TEXT_WINDOW.as_secs()
+            );
+        }
+    }
 }
 
 /// Tracks held remote inputs so a client disconnect can release them.
@@ -1409,6 +1481,125 @@ mod tests {
         let error = send_event(&sender, vec![2u8], &shutdown).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         releaser.join().unwrap();
+    }
+
+    #[test]
+    fn cut_text_limiter_bounds_messages_and_bytes_per_window() {
+        let mut limiter = CutTextLimiter::new();
+        for _ in 0..MAX_CUT_TEXT_PER_WINDOW {
+            assert!(limiter.admit(1024));
+        }
+        assert!(!limiter.admit(1), "the message budget must hold");
+        limiter.drop_message();
+        limiter.drop_message();
+
+        // A fresh window admits again.
+        limiter.window_start = Instant::now() - CUT_TEXT_WINDOW;
+        assert!(limiter.admit(1));
+
+        // The byte budget bounds large messages independently.
+        let mut limiter = CutTextLimiter::new();
+        assert!(limiter.admit(MAX_CUT_TEXT_BYTES_PER_WINDOW));
+        assert!(!limiter.admit(1), "the byte budget must hold");
+    }
+
+    #[test]
+    fn remote_cut_text_is_rate_limited() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let store = Arc::new(FrameStore::new());
+        store.publish(Arc::new(Frame::new(2, 2, vec![0; 16]).unwrap()));
+        let server_store = Arc::clone(&store);
+        let server_shutdown = Arc::new(AtomicBool::new(false));
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::channel(32);
+        let (remote_clipboard_tx, mut remote_clipboard_rx) = tokio::sync::mpsc::channel(32);
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            configure_stream(&stream).unwrap();
+            let (_clipboard_tx, mut clipboard_rx) = tokio::sync::broadcast::channel(1);
+            let _ = handle_client(
+                stream,
+                &server_store,
+                &RfbConfig {
+                    width: 2,
+                    height: 2,
+                    name: "test".to_string(),
+                    input_enabled: true,
+                    cursor_enabled: false,
+                    clipboard_enabled: true,
+                    max_clients: 4,
+                    encodings: None,
+                    client_timeout: Duration::ZERO,
+                    handshake_timeout: Duration::from_secs(60),
+                    compression_level: crate::cli::DEFAULT_COMPRESSION_LEVEL,
+                    authentication: None,
+                },
+                &server_shutdown,
+                Some(&input_tx),
+                Some(&remote_clipboard_tx),
+                &mut clipboard_rx,
+                None,
+                &AuthLimiter::new(),
+            );
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut version = [0u8; 12];
+        client.read_exact(&mut version).unwrap();
+        client.write_all(RFB_VERSION).unwrap();
+        let mut security = [0u8; 2];
+        client.read_exact(&mut security).unwrap();
+        client.write_all(&[1]).unwrap();
+        let mut security_result = [0u8; 4];
+        client.read_exact(&mut security_result).unwrap();
+        client.write_all(&[1]).unwrap();
+        let mut server_init = [0u8; 24];
+        client.read_exact(&mut server_init).unwrap();
+
+        // More cut text than the window allows, then a key event. The key
+        // event is processed after every cut text before it, so once it is
+        // queued the clipboard queue holds everything that was delivered.
+        let text = b"hello";
+        for _ in 0..MAX_CUT_TEXT_PER_WINDOW + 3 {
+            let mut cut_text = vec![6, 0, 0, 0];
+            cut_text.extend_from_slice(&(text.len() as u32).to_be_bytes());
+            cut_text.extend_from_slice(text);
+            client.write_all(&cut_text).unwrap();
+        }
+        client.write_all(&[4, 1, 0, 0, 0, 0, 0, 0x61]).unwrap();
+        assert_eq!(
+            input_rx.blocking_recv(),
+            Some(ClientEvent::Key {
+                keysym: 0x61,
+                pressed: true
+            })
+        );
+
+        let mut delivered = 0;
+        while remote_clipboard_rx.try_recv().is_ok() {
+            delivered += 1;
+        }
+        assert_eq!(
+            delivered, MAX_CUT_TEXT_PER_WINDOW,
+            "cut text past the rate limit must be dropped"
+        );
+
+        // Dropped messages keep the stream synchronized and the session
+        // alive.
+        client.write_all(&[4, 0, 0, 0, 0, 0, 0, 0x61]).unwrap();
+        assert_eq!(
+            input_rx.blocking_recv(),
+            Some(ClientEvent::Key {
+                keysym: 0x61,
+                pressed: false
+            })
+        );
+
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]
