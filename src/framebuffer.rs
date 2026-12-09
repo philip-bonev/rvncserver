@@ -403,6 +403,10 @@ fn expected_len(width: u32, height: u32) -> Result<usize, FrameError> {
         .ok_or(FrameError::InvalidDimensions)
 }
 
+/// Most damage rectangles accepted for one frame. More than this is treated as
+/// the whole frame being unreliable or changed.
+const MAX_CAPTURE_DAMAGE_REGIONS: usize = 512;
+
 fn normalize_damage(
     frame: &VideoFrame,
     crop_x: u32,
@@ -415,7 +419,6 @@ fn normalize_damage(
     if frame.meta.damage.is_empty() {
         return FrameDamage::Full;
     }
-    const MAX_CAPTURE_DAMAGE_REGIONS: usize = 512;
     if frame.meta.damage.len() > MAX_CAPTURE_DAMAGE_REGIONS {
         return FrameDamage::Full;
     }
@@ -455,6 +458,103 @@ fn normalize_damage(
     FrameDamage::Regions(regions)
 }
 
+/// Damage between two frames of the same size, computed from their pixels.
+///
+/// Damage metadata is optional and some producers omit it, which surfaces as
+/// `FrameDamage::Full` and would turn every incremental update into a
+/// full-frame refresh. The difference between two consecutive published frames
+/// is exactly the damage clients tracking published sequences need, so
+/// comparing pixels recovers it. The comparison is conservative: it reports
+/// `Full` when the frames cannot be compared or when most of the frame changed.
+fn diff_damage(previous: &Frame, current: &Frame) -> FrameDamage {
+    /// Changed rows this far apart still merge into one rectangle, so
+    /// scattered changes do not produce one rectangle per row run.
+    const BAND_MERGE_GAP: u32 = 16;
+
+    if previous.width != current.width || previous.height != current.height {
+        return FrameDamage::Full;
+    }
+    let width = current.width as usize;
+    let height = current.height as usize;
+    let Some(row_bytes) = width.checked_mul(4) else {
+        return FrameDamage::Full;
+    };
+    let Some(frame_bytes) = row_bytes.checked_mul(height) else {
+        return FrameDamage::Full;
+    };
+    if previous.data.len() < frame_bytes || current.data.len() < frame_bytes {
+        return FrameDamage::Full;
+    }
+
+    let mut regions: Vec<DamageRect> = Vec::new();
+    let mut changed_rows = 0usize;
+    // Top, bottom (exclusive), and column extent of the band being collected.
+    let mut band: Option<(u32, u32, u32, u32)> = None;
+    for y in 0..height {
+        let start = y * row_bytes;
+        let old_row = previous
+            .data
+            .get(start..start + row_bytes)
+            .unwrap_or_default();
+        let new_row = current
+            .data
+            .get(start..start + row_bytes)
+            .unwrap_or_default();
+        if old_row == new_row {
+            continue;
+        }
+        changed_rows += 1;
+        if changed_rows * 2 > height {
+            return FrameDamage::Full;
+        }
+        let (left, right) = row_extent(old_row, new_row);
+        let y = y as u32;
+        band = Some(match band {
+            Some((top, bottom, band_left, band_right)) if y <= bottom + BAND_MERGE_GAP => {
+                (top, y + 1, band_left.min(left), band_right.max(right))
+            }
+            Some((top, bottom, band_left, band_right)) => {
+                regions.push(DamageRect {
+                    x: band_left,
+                    y: top,
+                    width: band_right - band_left,
+                    height: bottom - top,
+                });
+                (y, y + 1, left, right)
+            }
+            None => (y, y + 1, left, right),
+        });
+    }
+    if let Some((top, bottom, band_left, band_right)) = band {
+        regions.push(DamageRect {
+            x: band_left,
+            y: top,
+            width: band_right - band_left,
+            height: bottom - top,
+        });
+    }
+    if regions.len() > MAX_CAPTURE_DAMAGE_REGIONS {
+        return FrameDamage::Full;
+    }
+    FrameDamage::Regions(regions)
+}
+
+/// Left (inclusive) and right (exclusive) pixel columns that differ between
+/// two rows known to differ.
+fn row_extent(old_row: &[u8], new_row: &[u8]) -> (u32, u32) {
+    let first = old_row
+        .chunks_exact(4)
+        .zip(new_row.chunks_exact(4))
+        .position(|(old, new)| old != new)
+        .unwrap_or(0);
+    let last = old_row
+        .chunks_exact(4)
+        .zip(new_row.chunks_exact(4))
+        .rposition(|(old, new)| old != new)
+        .unwrap_or(first);
+    (first as u32, last as u32 + 1)
+}
+
 /// Shared latest-frame store used to decouple capture from network clients.
 ///
 /// The capture loop publishes frames only while at least one client is
@@ -473,6 +573,9 @@ struct FrameStoreInner {
     published_at: Option<Instant>,
     damage_history: VecDeque<(u64, FrameDamage)>,
     last_source_sequence: Option<u64>,
+    /// Whether damage has been computed by frame comparison yet, so the
+    /// diagnostic for it is written once.
+    damage_compared: bool,
     clients: usize,
 }
 
@@ -503,6 +606,13 @@ impl FrameStore {
             .as_ref()
             .map_or(1, |(sequence, _)| sequence + 1);
         let mut damage = frame.damage.clone();
+        // A frame without usable damage metadata arrives as `Full`. Its real
+        // damage is the difference against the previously published frame,
+        // which is exactly what clients tracking published sequences need:
+        // without this every incremental update becomes a full-frame refresh.
+        // Producer damage that exists is left alone, so a size change or a
+        // capture gap below still invalidates it.
+        let damage_unknown = damage == FrameDamage::Full;
         // A size change invalidates the client's framebuffer entirely.
         if inner.latest.as_ref().is_some_and(|(_, previous)| {
             (previous.width, previous.height) != (frame.width, frame.height)
@@ -519,6 +629,17 @@ impl FrameStore {
             inner.last_source_sequence = Some(source_sequence);
         } else {
             inner.last_source_sequence = None;
+        }
+        if damage_unknown && damage == FrameDamage::Full && inner.latest.is_some() {
+            if let Some((_, previous)) = &inner.latest {
+                damage = diff_damage(previous, &frame);
+            }
+            if !inner.damage_compared {
+                inner.damage_compared = true;
+                crate::timestamped_log!(
+                    "capture: producer supplied no usable damage metadata; computing damage by comparing frames"
+                );
+            }
         }
         inner.damage_history.push_back((sequence, damage));
         while inner.damage_history.len() > DAMAGE_HISTORY_LIMIT {
@@ -975,6 +1096,54 @@ mod tests {
         }
 
         assert_eq!(store.changes_since(0).unwrap().damage, FrameDamage::Full);
+        assert_eq!(store.changes_since(1).unwrap().damage, FrameDamage::Full);
+    }
+
+    #[test]
+    fn compared_damage_covers_only_the_changed_area() {
+        // Frames without damage metadata arrive as `Full`; the store must
+        // still hand clients the actual difference instead of a full refresh.
+        let store = FrameStore::new();
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        store.publish(Arc::new(Frame::new(64, 64, pixels.clone()).unwrap()));
+
+        for y in 56..64 {
+            for x in 56..64 {
+                pixels[(y * 64 + x) * 4] = 1;
+            }
+        }
+        store.publish(Arc::new(Frame::new(64, 64, pixels).unwrap()));
+
+        assert_eq!(
+            store.changes_since(1).unwrap().damage,
+            FrameDamage::Regions(vec![DamageRect {
+                x: 56,
+                y: 56,
+                width: 8,
+                height: 8
+            }])
+        );
+    }
+
+    #[test]
+    fn compared_damage_reports_no_change_for_identical_frames() {
+        let store = FrameStore::new();
+        let pixels = vec![0u8; 8 * 8 * 4];
+        store.publish(Arc::new(Frame::new(8, 8, pixels.clone()).unwrap()));
+        store.publish(Arc::new(Frame::new(8, 8, pixels).unwrap()));
+
+        assert_eq!(
+            store.changes_since(1).unwrap().damage,
+            FrameDamage::Regions(Vec::new())
+        );
+    }
+
+    #[test]
+    fn compared_damage_falls_back_to_full_when_most_of_the_frame_changed() {
+        let store = FrameStore::new();
+        store.publish(Arc::new(Frame::new(8, 8, vec![0; 8 * 8 * 4]).unwrap()));
+        store.publish(Arc::new(Frame::new(8, 8, vec![1; 8 * 8 * 4]).unwrap()));
+
         assert_eq!(store.changes_since(1).unwrap().damage, FrameDamage::Full);
     }
 }

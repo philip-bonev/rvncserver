@@ -299,7 +299,9 @@ This captures one normalized frame and writes it as a binary PPM file.
 - Bidirectional text clipboard transfer through the portal when
   `--enable-clipboard` is set
 - Full responses for non-incremental requests and damage-region rectangles for
-  incremental requests when PipeWire supplies reliable damage metadata
+  incremental requests. Damage regions come from PipeWire metadata when the
+  producer supplies it and are computed by comparing frames otherwise, so a
+  producer that omits damage metadata does not force full-frame updates
 - Bounded damage history; missed or unavailable damage falls back to a full
   framebuffer region to preserve correctness
 - Per-peer rate limiting of authentication attempts
@@ -380,6 +382,12 @@ This captures one normalized frame and writes it as a binary PPM file.
   shared-memory frame copies in about a millisecond. Direct FD passthrough is
   disabled either way. Lamco maps and copies supported linear DMA-BUFs into
   CPU memory; non-linear or non-mappable buffers may be skipped or unreadable.
+- Damage metadata is optional for producers and some omit it (observed with
+  COSMIC on shared-memory buffers: neither `SPA_META_VideoDamage` nor
+  `SPA_META_Header` is attached). The server then computes damage by comparing
+  each captured frame with the previously published one, which costs one
+  frame-sized comparison per frame and reports changed areas as merged row
+  bands, so an update can be larger than the exact damage.
 - While no client is connected, capture is throttled to one frame per second
   so the server does not copy and process frames for nobody. The framebuffer
   stays recent enough that a client connecting later starts from an image no
