@@ -373,9 +373,18 @@ This captures one normalized frame and writes it as a binary PPM file.
   or raw. CopyRect source discovery is deliberately bounded to
   nearby regions and only runs after the client has received a full framebuffer.
   Hextile sends complex or noisy 16×16 tiles as Raw within the Hextile rectangle.
-- DMA-BUF negotiation is requested where available, but direct FD passthrough
-  is disabled. Lamco maps and copies supported linear DMA-BUFs into CPU memory;
-  non-linear or non-mappable buffers may be skipped or unreadable.
+- Capture negotiates shared-memory buffers first and falls back to DMA-BUF
+  when they deliver no frames at all: every frame has to be copied into CPU
+  memory before it can be sent to a client, and reading a GPU-resident DMA-BUF
+  frame can cost hundreds of milliseconds on discrete-GPU systems while a
+  shared-memory frame copies in about a millisecond. Direct FD passthrough is
+  disabled either way. Lamco maps and copies supported linear DMA-BUFs into
+  CPU memory; non-linear or non-mappable buffers may be skipped or unreadable.
+- While no client is connected, capture is throttled to one frame per second
+  so the server does not copy and process frames for nobody. The framebuffer
+  stays recent enough that a client connecting later starts from an image no
+  more than about a second old; a connected client receives every frame. The
+  throttle is released within a second of a client connecting.
 - Non-identity buffer transforms are rejected rather than displayed
   incorrectly.
 - Resolution changes are announced live through the DesktopSize
@@ -407,6 +416,14 @@ This captures one normalized frame and writes it as a binary PPM file.
   LTS (noble), with `xdg-desktop-portal-cosmic` (PipeWire 1.6.8 at the first
   verification). COSMIC rejects application-scoped persistence; the
   non-persistent fallback works.
+- Shared-memory capture and the idle throttle were verified on the same COSMIC
+  setup, on a machine with a discrete AMD GPU and an Intel display. There the
+  DMA-BUF path read back at about 23 MB/s, which cost roughly 360 ms of CPU per
+  1920x1080 frame and pinned one core even with no client connected; with
+  shared-memory buffers capture idles at about 2% of one core with no client
+  and about 27% of one core while clients receive full-rate frames. The
+  DMA-BUF fallback has not been exercised against a producer that refuses
+  shared-memory buffers.
 - macOS Screen Sharing is the primary test client. Framebuffer updates,
   keyboard and pointer input (including modifiers and special keys), and
   connection handling were exercised through it — including sustained

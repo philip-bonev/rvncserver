@@ -27,7 +27,9 @@ use std::time::Duration;
 
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::remote_desktop::DeviceType;
-use lamco_pipewire::{PipeWireThreadCommand, PipeWireThreadManager, PwStreamState, StreamConfig};
+use lamco_pipewire::{
+    FrameGate, PipeWireThreadCommand, PipeWireThreadManager, PwStreamState, StreamConfig,
+};
 use lamco_portal::{
     ClipboardManager, PortalConfig, PortalError, PortalManager, PortalSessionHandle,
 };
@@ -57,8 +59,14 @@ pub struct CaptureConfig {
     pub framerate: u32,
     /// Number of PipeWire buffers requested.
     pub buffer_count: u32,
-    /// Whether to negotiate DMA-BUF buffers. Lamco maps and copies supported
-    /// linear DMA-BUFs into CPU memory; direct FD passthrough remains disabled.
+    /// Whether to negotiate DMA-BUF buffers instead of shared-memory ones.
+    ///
+    /// Shared memory is the default because every frame has to reach the CPU
+    /// anyway before it can be sent to a client. Lamco copies DMA-BUF frames
+    /// the same way, and reading GPU-resident memory through its mapping can
+    /// cost hundreds of milliseconds per frame on discrete-GPU systems, while
+    /// shared-memory frames copy in about a millisecond. Direct FD passthrough
+    /// remains disabled.
     pub use_dmabuf: bool,
     /// Request keyboard and pointer injection permission from the portal.
     pub enable_input: bool,
@@ -71,7 +79,7 @@ impl Default for CaptureConfig {
         Self {
             framerate: 30,
             buffer_count: 3,
-            use_dmabuf: true,
+            use_dmabuf: false,
             enable_input: false,
             enable_clipboard: false,
         }
@@ -92,6 +100,7 @@ pub struct CaptureSession {
     pointer_buttons: u8,
     layout: MonitorLayout,
     composite: Composite,
+    frame_gate: FrameGate,
     frame_error_log: Option<std::time::Instant>,
 }
 
@@ -287,43 +296,14 @@ impl CaptureSession {
         let pipewire_fd = session.pipewire_fd();
         let mut pipewire = PipeWireThreadManager::new(pipewire_fd)?;
 
-        for (index, monitor) in monitors.iter().enumerate() {
-            let (node_id, _, size) = monitor;
-            let stream_config = StreamConfig::new("rvncserver")
-                .with_resolution(size.0, size.1)
-                .with_framerate(config.framerate)
-                .with_dmabuf(config.use_dmabuf)
-                .with_buffer_count(config.buffer_count);
-            let (response_tx, response_rx) = mpsc::sync_channel(1);
-            if let Err(error) = pipewire.send_command(PipeWireThreadCommand::CreateStream {
-                stream_id: index as u32,
-                node_id: *node_id,
-                config: stream_config,
-                response_tx,
-            }) {
-                let _ = pipewire.shutdown();
-                return Err(error.into());
-            }
+        // Installed before the streams exist: a stream takes its frame gate
+        // when it is created, and recreated streams pick up the same one.
+        let frame_gate = FrameGate::new();
+        pipewire.set_frame_gate(frame_gate.clone());
 
-            match response_rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    let _ = pipewire.shutdown();
-                    return Err(error.into());
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = pipewire.shutdown();
-                    return Err(AppError::Capture(format!(
-                        "timed out waiting for PipeWire stream {index} to be created"
-                    )));
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let _ = pipewire.shutdown();
-                    return Err(AppError::Capture(
-                        "PipeWire thread exited while creating the stream".to_string(),
-                    ));
-                }
-            }
+        if let Err(error) = create_streams(&pipewire, &layout, &config) {
+            let _ = pipewire.shutdown();
+            return Err(error);
         }
 
         let (width, height) = layout.size();
@@ -340,6 +320,7 @@ impl CaptureSession {
             pointer_buttons: 0,
             layout,
             composite,
+            frame_gate,
             frame_error_log: None,
         })
     }
@@ -609,37 +590,138 @@ impl CaptureSession {
         }
     }
 
+    /// Admit at most one captured frame per `interval`, or every frame when
+    /// `None`.
+    ///
+    /// Declined frames are dropped inside PipeWire before their pixels are
+    /// copied, which is the expensive part of capture: a CPU copy of a
+    /// GPU-resident DMA-BUF frame can cost hundreds of milliseconds. This is
+    /// what keeps an idle server from burning a core while no client needs
+    /// updates. A frame whose cursor metadata changed is always taken, so a
+    /// published image can never silently freeze the pointer.
+    pub fn set_frame_interval(&self, interval: Option<Duration>) {
+        match interval {
+            Some(interval) => self.frame_gate.close_to(interval),
+            None => self.frame_gate.open(),
+        }
+    }
+
+    /// Recreate the capture streams using `config`.
+    ///
+    /// The portal session and the monitor layout are kept; only the PipeWire
+    /// streams are destroyed and connected again. This renegotiates the buffer
+    /// type when the one in use delivers no frames at all, which some producers
+    /// do instead of rejecting an unsupported buffer type. Stream state events
+    /// produced by the churn are discarded so they cannot be mistaken for a
+    /// lost capture.
+    pub fn restart_streams(&mut self, config: &CaptureConfig) -> Result<(), AppError> {
+        destroy_streams(&self.pipewire, self.layout.monitors().len());
+        create_streams(&self.pipewire, &self.layout, config)?;
+        let _ = self.pipewire.drain_state_events();
+        Ok(())
+    }
+
     /// Stop the PipeWire stream and join the capture thread.
     pub fn shutdown(&mut self) {
-        for index in 0..self.layout.monitors().len() {
-            let (response_tx, response_rx) = mpsc::sync_channel(1);
-            match self
-                .pipewire
-                .send_command(PipeWireThreadCommand::DestroyStream {
-                    stream_id: index as u32,
-                    response_tx,
-                }) {
-                Ok(()) => match response_rx.recv_timeout(Duration::from_secs(2)) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        crate::timestamped_log!("capture: stream destruction failed: {error}");
-                    }
-                    Err(error) => {
-                        crate::timestamped_log!(
-                            "capture: stream destruction did not complete: {error}"
-                        );
-                    }
-                },
-                Err(error) => {
-                    crate::timestamped_log!(
-                        "capture: could not request stream destruction: {error}"
-                    );
-                }
-            }
-        }
+        destroy_streams(&self.pipewire, self.layout.monitors().len());
 
         if let Err(error) = self.pipewire.shutdown() {
             crate::timestamped_log!("capture: PipeWire shutdown failed: {error}");
+        }
+    }
+}
+
+/// Wait for the first usable frame, recreating the capture streams with
+/// DMA-BUF buffers when shared-memory buffers deliver none.
+///
+/// Shared memory is negotiated first because a CPU consumer copies every frame
+/// anyway and a DMA-BUF copy can be orders of magnitude more expensive. A
+/// producer that cannot supply shared-memory buffers simply never delivers a
+/// frame, so a failed first frame renegotiates once with DMA-BUF instead of
+/// failing. `config.use_dmabuf` records the buffer type that worked, so later
+/// stream restarts keep using it.
+pub async fn wait_for_first_frame_with_fallback(
+    session: &mut CaptureSession,
+    config: &mut CaptureConfig,
+    timeout: Duration,
+    capture_cursor: bool,
+) -> Result<CapturedFrame, AppError> {
+    match session.wait_for_first_frame(timeout, capture_cursor).await {
+        Ok(first) => Ok(first),
+        Err(error) if config.use_dmabuf => Err(error),
+        Err(error) => {
+            crate::timestamped_log!(
+                "capture: no frames with shared-memory buffers ({error}); recreating capture streams with DMA-BUF"
+            );
+            config.use_dmabuf = true;
+            session.restart_streams(config)?;
+            session.wait_for_first_frame(timeout, capture_cursor).await
+        }
+    }
+}
+
+/// Connect one PipeWire stream per captured monitor.
+fn create_streams(
+    pipewire: &PipeWireThreadManager,
+    layout: &MonitorLayout,
+    config: &CaptureConfig,
+) -> Result<(), AppError> {
+    for (index, monitor) in layout.monitors().iter().enumerate() {
+        let stream_config = StreamConfig::new("rvncserver")
+            .with_resolution(monitor.size.0, monitor.size.1)
+            .with_framerate(config.framerate)
+            .with_dmabuf(config.use_dmabuf)
+            .with_buffer_count(config.buffer_count);
+        let (response_tx, response_rx) = mpsc::sync_channel(1);
+        if let Err(error) = pipewire.send_command(PipeWireThreadCommand::CreateStream {
+            stream_id: index as u32,
+            node_id: monitor.node_id,
+            config: stream_config,
+            response_tx,
+        }) {
+            return Err(error.into());
+        }
+
+        match response_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error.into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(AppError::Capture(format!(
+                    "timed out waiting for PipeWire stream {index} to be created"
+                )));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(AppError::Capture(
+                    "PipeWire thread exited while creating the stream".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Destroy every capture stream, waiting briefly for each to go away.
+fn destroy_streams(pipewire: &PipeWireThreadManager, stream_count: usize) {
+    for index in 0..stream_count {
+        let (response_tx, response_rx) = mpsc::sync_channel(1);
+        match pipewire.send_command(PipeWireThreadCommand::DestroyStream {
+            stream_id: index as u32,
+            response_tx,
+        }) {
+            Ok(()) => match response_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    crate::timestamped_log!("capture: stream destruction failed: {error}");
+                }
+                Err(error) => {
+                    crate::timestamped_log!(
+                        "capture: stream destruction did not complete: {error}"
+                    );
+                }
+            },
+            Err(error) => {
+                crate::timestamped_log!("capture: could not request stream destruction: {error}");
+            }
         }
     }
 }
@@ -773,8 +855,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_to_dmabuf_negotiation_without_fd_passthrough() {
-        assert!(CaptureConfig::default().use_dmabuf);
+    fn defaults_to_cpu_readable_buffers_without_fd_passthrough() {
+        // Shared memory first: every frame reaches the CPU before it can be
+        // sent to a client, and copying a GPU-resident DMA-BUF frame can cost
+        // hundreds of milliseconds. DMA-BUF stays available as the fallback
+        // for producers without shared-memory buffers.
+        assert!(!CaptureConfig::default().use_dmabuf);
         assert!(!CaptureConfig::default().enable_input);
         assert!(!CaptureConfig::default().enable_clipboard);
         assert!(!StreamConfig::new("test").dmabuf_passthrough);

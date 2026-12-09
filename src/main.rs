@@ -23,7 +23,7 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use rvncserver::capture::{CaptureConfig, CaptureSession};
+use rvncserver::capture::{CaptureConfig, CaptureSession, wait_for_first_frame_with_fallback};
 use rvncserver::cli::{self, AuthMode, Command, Config, LogTarget, RfbEncoding};
 use rvncserver::error::AppError;
 use rvncserver::server;
@@ -157,11 +157,16 @@ fn report_error(error: AppError) -> ExitCode {
 
 async fn run_server(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> {
     if let Some(path) = config.capture_probe.clone() {
-        let mut capture = CaptureSession::start(CaptureConfig::default()).await?;
+        let mut capture_config = CaptureConfig::default();
+        let mut capture = CaptureSession::start(capture_config.clone()).await?;
         rvncserver::timestamped_log!("capture: waiting for the first frame...");
-        let captured = capture
-            .wait_for_first_frame(CAPTURE_PROBE_TIMEOUT, false)
-            .await?;
+        let captured = wait_for_first_frame_with_fallback(
+            &mut capture,
+            &mut capture_config,
+            CAPTURE_PROBE_TIMEOUT,
+            false,
+        )
+        .await?;
         captured.frame.write_ppm(&path)?;
         rvncserver::timestamped_log!(
             "capture: wrote {}x{} frame to {}",

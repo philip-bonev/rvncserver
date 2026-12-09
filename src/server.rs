@@ -23,7 +23,7 @@ use lamco_pipewire::PwStreamState;
 use lamco_portal::PortalError;
 use tokio::sync::mpsc;
 
-use crate::capture::{CaptureConfig, CaptureSession};
+use crate::capture::{CaptureConfig, CaptureSession, wait_for_first_frame_with_fallback};
 use crate::cli::{AuthMode, Config};
 use crate::clipboard::{
     ClipboardBackend, ClipboardEvent, ClipboardListenerEvent, ClipboardService,
@@ -35,6 +35,12 @@ use crate::input::{ClientEvent, latin1_to_utf8, utf8_to_latin1};
 use crate::rfb;
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(20);
+/// While no client is connected, take at most one captured frame per this
+/// interval instead of every frame. Capture keeps running so a client that
+/// connects later starts from a recent image rather than the frame from the
+/// moment the previous client left, but nothing is copied and processed at
+/// full rate for nobody. A connected client gets every frame.
+const IDLE_CAPTURE_INTERVAL: Duration = Duration::from_secs(1);
 /// Depth of the remote clipboard queue. Each entry can carry up to 1 MiB of
 /// cut text, so this bounds queued remote clipboard bytes to a few megabytes
 /// no matter how fast a client sends.
@@ -119,7 +125,7 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
         );
     }
 
-    let capture_config = CaptureConfig {
+    let mut capture_config = CaptureConfig {
         enable_input: config.enable_input,
         enable_clipboard: config.enable_clipboard,
         ..CaptureConfig::default()
@@ -137,9 +143,13 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
     let rfb_clipboard_enabled = clipboard_enabled;
 
     crate::timestamped_log!("capture: waiting for the first frame...");
-    let first_capture = capture
-        .wait_for_first_frame(FIRST_FRAME_TIMEOUT, config.enable_cursor)
-        .await?;
+    let first_capture = wait_for_first_frame_with_fallback(
+        &mut capture,
+        &mut capture_config,
+        FIRST_FRAME_TIMEOUT,
+        config.enable_cursor,
+    )
+    .await?;
     let first_frame = first_capture.frame;
 
     let width = u16::try_from(first_frame.width).map_err(|_| {
@@ -204,6 +214,9 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
     let mut notify = capture.frame_notify();
     let mut last_frame_seen = Instant::now();
     let mut last_stall_warning: Option<Instant> = None;
+    // The frame gate starts open; the first loop pass throttles it while no
+    // client is connected.
+    let mut applied_capture_interval: Option<Duration> = None;
     // Startup transitions may still be queued after the first frame. Discard
     // them so they are not mistaken for a later capture loss.
     let _ = capture.drain_state_events();
@@ -319,9 +332,13 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
                 ));
             };
 
-            let first = match session
-                .wait_for_first_frame(FIRST_FRAME_TIMEOUT, config.enable_cursor)
-                .await
+            let first = match wait_for_first_frame_with_fallback(
+                &mut session,
+                &mut capture_config,
+                FIRST_FRAME_TIMEOUT,
+                config.enable_cursor,
+            )
+            .await
             {
                 Ok(first) => first,
                 Err(error) => {
@@ -362,6 +379,16 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
             capture_lost = false;
             crate::timestamped_log!("capture: session reinitialized");
             continue;
+        }
+
+        // Copies and publishes are only worth their cost while a client can
+        // see the result. With no client connected the capture pipeline takes
+        // one frame per IDLE_CAPTURE_INTERVAL, which is recent enough for a
+        // client that connects later; a connected client gets every frame.
+        let interval = capture_interval(store.has_clients());
+        if interval != applied_capture_interval {
+            capture.set_frame_interval(interval);
+            applied_capture_interval = interval;
         }
 
         tokio::select! {
@@ -454,6 +481,11 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
     Ok(())
 }
 
+/// How often capture may hand over frames given the connected client count.
+fn capture_interval(has_clients: bool) -> Option<Duration> {
+    (!has_clients).then_some(IDLE_CAPTURE_INTERVAL)
+}
+
 async fn recv_clipboard_event(
     receiver: &mut Option<mpsc::UnboundedReceiver<ClipboardListenerEvent>>,
 ) -> Option<ClipboardListenerEvent> {
@@ -535,4 +567,15 @@ fn is_permission_denial(error: &str) -> bool {
         || lower.contains("canceled")
         || lower.contains("permission")
         || lower.contains("not authorized")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_is_throttled_only_while_no_client_is_connected() {
+        assert_eq!(capture_interval(false), Some(IDLE_CAPTURE_INTERVAL));
+        assert_eq!(capture_interval(true), None);
+    }
 }
