@@ -127,6 +127,12 @@ pub(super) const VENCRYPT_SUBTYPE_X509_PLAIN: u32 = 262;
 
 pub(super) const VENCRYPT_SUBTYPE_X509_VNC: u32 = 261;
 
+/// The standard RFB `VncAuth` security type used as a VeNCrypt 0.2 sub-type:
+/// the specification reserves sub-types 1-255 for the standard RFB security
+/// types, so a client without X.509 support can still negotiate through
+/// VeNCrypt and then use classic VNC authentication.
+pub(super) const VENCRYPT_SUBTYPE_VNC_AUTH: u32 = SECURITY_TYPE_VNC_AUTH as u32;
+
 pub(super) fn negotiate_vnc_tls_with_fallback(
     mut tcp_stream: TcpStream,
     version: RfbVersion,
@@ -159,15 +165,38 @@ pub(super) fn negotiate_vnc_tls_with_fallback(
                     Ok(ClientStream::Plain(tcp_stream))
                 }
                 SECURITY_TYPE_VENCRYPT => {
-                    let mut stream = negotiate_vencrypt_tls_after_security_type(
-                        tcp_stream,
-                        tls,
-                        VENCRYPT_SUBTYPE_X509_VNC,
-                        "VeNCrypt X509Vnc",
+                    // X509Vnc is offered first so clients that can verify the
+                    // server certificate negotiate TLS; VncAuth is the
+                    // documented plaintext fallback for clients without X.509
+                    // support. The client's choice is honored either way.
+                    let chosen = negotiate_vencrypt_subtypes(
+                        &mut tcp_stream,
+                        &[VENCRYPT_SUBTYPE_X509_VNC, VENCRYPT_SUBTYPE_VNC_AUTH],
                         shutdown,
                     )?;
-                    negotiate_vnc_auth(&mut stream, version, password, false, shutdown)?;
-                    Ok(stream)
+                    match chosen {
+                        VENCRYPT_SUBTYPE_VNC_AUTH => {
+                            crate::timestamped_log!(
+                                "security warning: client selected unencrypted VNC authentication inside VeNCrypt instead of X509Vnc"
+                            );
+                            negotiate_vnc_auth(
+                                &mut tcp_stream,
+                                version,
+                                password,
+                                false,
+                                shutdown,
+                            )?;
+                            Ok(ClientStream::Plain(tcp_stream))
+                        }
+                        VENCRYPT_SUBTYPE_X509_VNC => {
+                            let mut stream = vencrypt_tls_handshake(tcp_stream, tls, shutdown)?;
+                            negotiate_vnc_auth(&mut stream, version, password, false, shutdown)?;
+                            Ok(stream)
+                        }
+                        selected => Err(invalid_data(format!(
+                            "client selected unsupported VeNCrypt sub-type {selected}"
+                        ))),
+                    }
                 }
                 selected => Err(invalid_data(format!(
                     "client selected unsupported security type {selected}"
@@ -187,13 +216,8 @@ pub(super) fn negotiate_vencrypt(
     expected_password: &[u8],
     shutdown: &AtomicBool,
 ) -> io::Result<ClientStream> {
-    let mut stream = negotiate_vencrypt_tls(
-        tcp_stream,
-        tls,
-        VENCRYPT_SUBTYPE_X509_PLAIN,
-        "VeNCrypt X509Plain",
-        shutdown,
-    )?;
+    let mut stream =
+        negotiate_vencrypt_tls(tcp_stream, tls, VENCRYPT_SUBTYPE_X509_PLAIN, shutdown)?;
     let username_length = read_u32(&mut stream, shutdown)?;
     let password_length = read_u32(&mut stream, shutdown)?;
     if username_length > 1024 || password_length > 1024 {
@@ -223,11 +247,11 @@ pub(super) fn negotiate_vencrypt_tls(
     mut tcp_stream: TcpStream,
     tls: &Arc<rustls::ServerConfig>,
     subtype: u32,
-    subtype_name: &str,
     shutdown: &AtomicBool,
 ) -> io::Result<ClientStream> {
     negotiate_vencrypt_security_type(&mut tcp_stream, shutdown)?;
-    negotiate_vencrypt_tls_after_security_type(tcp_stream, tls, subtype, subtype_name, shutdown)
+    negotiate_vencrypt_subtypes(&mut tcp_stream, &[subtype], shutdown)?;
+    vencrypt_tls_handshake(tcp_stream, tls, shutdown)
 }
 
 pub(super) fn negotiate_vencrypt_security_type(
@@ -243,15 +267,13 @@ pub(super) fn negotiate_vencrypt_security_type(
     Ok(())
 }
 
-pub(super) fn negotiate_vencrypt_tls_after_security_type(
+/// Perform the TLS handshake of a VeNCrypt TLS/X.509 sub-type. The TLS
+/// setup-status byte has already been sent by the sub-type negotiation.
+fn vencrypt_tls_handshake(
     mut tcp_stream: TcpStream,
     tls: &Arc<rustls::ServerConfig>,
-    subtype: u32,
-    subtype_name: &str,
     shutdown: &AtomicBool,
 ) -> io::Result<ClientStream> {
-    negotiate_vencrypt_subtype(&mut tcp_stream, subtype, subtype_name, shutdown)?;
-
     let mut connection = rustls::ServerConnection::new(Arc::clone(tls))
         .map_err(|error| io::Error::other(format!("could not create TLS connection: {error}")))?;
     while connection.is_handshaking() {
@@ -274,12 +296,19 @@ pub(super) fn negotiate_vencrypt_tls_after_security_type(
     ))))
 }
 
-pub(super) fn negotiate_vencrypt_subtype(
+/// VeNCrypt 0.2 sub-type negotiation: the version exchange, the offered
+/// sub-type list, and the client's choice.
+///
+/// Returns the chosen sub-type, which is always one of `subtypes`. Sub-types
+/// that continue with a TLS handshake are acknowledged with the TLS
+/// setup-status byte (non-zero, consumed by the client's TLS layer before the
+/// handshake, as in TigerVNC's `SSecurityTLS`); plain sub-types continue
+/// directly with their own authentication exchange and no status byte.
+pub(super) fn negotiate_vencrypt_subtypes(
     stream: &mut TcpStream,
-    subtype: u32,
-    subtype_name: &str,
+    subtypes: &[u32],
     shutdown: &AtomicBool,
-) -> io::Result<()> {
+) -> io::Result<u32> {
     write_all_interruptible(stream, &[0, 2], shutdown)?;
     let mut client_version = [0u8; 2];
     read_exact_interruptible(stream, &mut client_version, shutdown)?;
@@ -289,15 +318,33 @@ pub(super) fn negotiate_vencrypt_subtype(
         ));
     }
     write_all_interruptible(stream, &[0], shutdown)?;
-    write_all_interruptible(stream, &[1], shutdown)?;
-    write_all_interruptible(stream, &subtype.to_be_bytes(), shutdown)?;
-    if read_u32(stream, shutdown)? != subtype {
+    let count = u8::try_from(subtypes.len())
+        .map_err(|_| invalid_data("too many VeNCrypt sub-types to offer"))?;
+    write_all_interruptible(stream, &[count], shutdown)?;
+    for subtype in subtypes {
+        write_all_interruptible(stream, &subtype.to_be_bytes(), shutdown)?;
+    }
+    let chosen = read_u32(stream, shutdown)?;
+    if !subtypes.contains(&chosen) {
         write_all_interruptible(stream, &[0], shutdown)?;
         return Err(invalid_data(format!(
-            "client did not select {subtype_name}"
+            "client selected VeNCrypt sub-type {chosen}, which was not offered"
         )));
     }
-    write_all_interruptible(stream, &[1], shutdown)
+    if vencrypt_subtype_starts_tls(chosen) {
+        write_all_interruptible(stream, &[1], shutdown)?;
+    }
+    Ok(chosen)
+}
+
+/// Whether a VeNCrypt 0.2 sub-type continues with a TLS handshake.
+///
+/// Sub-types 257-262 (`TLSNone` through `X509Plain`) start with the TLS
+/// setup-status byte followed by the handshake. The plain sub-types — the
+/// standard RFB security types reserved as sub-types 1-255, and `Plain` (256)
+/// — continue directly with their own authentication exchange.
+fn vencrypt_subtype_starts_tls(subtype: u32) -> bool {
+    (257..=262).contains(&subtype)
 }
 
 pub(super) fn negotiate_vnc_auth(
@@ -687,10 +734,9 @@ mod tests {
             if read_u8(&mut stream, &AtomicBool::new(false))? != SECURITY_TYPE_VENCRYPT {
                 return Err(invalid_data("client selected wrong outer security type"));
             }
-            negotiate_vencrypt_subtype(
+            negotiate_vencrypt_subtypes(
                 &mut stream,
-                VENCRYPT_SUBTYPE_X509_VNC,
-                "VeNCrypt X509Vnc",
+                &[VENCRYPT_SUBTYPE_X509_VNC],
                 &AtomicBool::new(false),
             )
         });
@@ -722,10 +768,194 @@ mod tests {
         client.read_exact(&mut subtype).unwrap();
         assert_eq!(u32::from_be_bytes(subtype), VENCRYPT_SUBTYPE_X509_VNC);
         client.write_all(&subtype).unwrap();
+        // TLS sub-types are acknowledged with the TLS setup-status byte.
         client.read_exact(&mut status).unwrap();
         assert_eq!(status, [1]);
 
+        let chosen = server.join().unwrap().unwrap();
+        assert_eq!(chosen, VENCRYPT_SUBTYPE_X509_VNC);
+    }
+
+    #[test]
+    fn vencrypt_sub_types_offer_x509_vnc_and_plain_vnc_auth() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            configure_stream(&stream).unwrap();
+            negotiate_vencrypt_subtypes(
+                &mut stream,
+                &[VENCRYPT_SUBTYPE_X509_VNC, VENCRYPT_SUBTYPE_VNC_AUTH],
+                &AtomicBool::new(false),
+            )
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        vencrypt_client_version_exchange(&mut client);
+
+        let mut subtype_count = [0; 1];
+        client.read_exact(&mut subtype_count).unwrap();
+        assert_eq!(subtype_count, [2]);
+        let mut offered = [0; 8];
+        client.read_exact(&mut offered).unwrap();
+        assert_eq!(
+            u32::from_be_bytes([offered[0], offered[1], offered[2], offered[3]]),
+            VENCRYPT_SUBTYPE_X509_VNC
+        );
+        assert_eq!(
+            u32::from_be_bytes([offered[4], offered[5], offered[6], offered[7]]),
+            VENCRYPT_SUBTYPE_VNC_AUTH
+        );
+
+        // The plain choice must not be acknowledged with the TLS
+        // setup-status byte: the next bytes on the wire belong to the
+        // chosen sub-type's own authentication exchange. The server thread
+        // has finished, so anything pending would still be readable.
+        client
+            .write_all(&VENCRYPT_SUBTYPE_VNC_AUTH.to_be_bytes())
+            .unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), VENCRYPT_SUBTYPE_VNC_AUTH);
+        let mut probe = [0u8; 1];
+        assert_eq!(
+            client.read(&mut probe).unwrap(),
+            0,
+            "unexpected byte after a plain VeNCrypt sub-type choice"
+        );
+    }
+
+    #[test]
+    fn vencrypt_sub_type_negotiation_rejects_an_unoffered_choice() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            configure_stream(&stream).unwrap();
+            negotiate_vencrypt_subtypes(
+                &mut stream,
+                &[VENCRYPT_SUBTYPE_X509_VNC, VENCRYPT_SUBTYPE_VNC_AUTH],
+                &AtomicBool::new(false),
+            )
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        vencrypt_client_version_exchange(&mut client);
+        let mut subtype_count = [0; 1];
+        client.read_exact(&mut subtype_count).unwrap();
+        let mut offered = [0; 8];
+        client.read_exact(&mut offered).unwrap();
+
+        // Hostile input: a sub-type that was never offered.
+        client
+            .write_all(&VENCRYPT_SUBTYPE_X509_PLAIN.to_be_bytes())
+            .unwrap();
+        let mut failure = [0u8; 1];
+        client.read_exact(&mut failure).unwrap();
+        assert_eq!(failure, [0]);
+
+        let error = server.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn vencrypt_sub_type_negotiation_rejects_a_truncated_choice() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            configure_stream(&stream).unwrap();
+            negotiate_vencrypt_subtypes(
+                &mut stream,
+                &[VENCRYPT_SUBTYPE_X509_VNC, VENCRYPT_SUBTYPE_VNC_AUTH],
+                &AtomicBool::new(false),
+            )
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        vencrypt_client_version_exchange(&mut client);
+        let mut subtype_count = [0; 1];
+        client.read_exact(&mut subtype_count).unwrap();
+        let mut offered = [0; 8];
+        client.read_exact(&mut offered).unwrap();
+
+        // Hostile input: two of the four sub-type bytes, then disconnect.
+        client.write_all(&[0, 0]).unwrap();
+        drop(client);
+
+        let error = server.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn combined_vnc_mode_allows_plain_vnc_auth_as_vencrypt_sub_type() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let tls = unused_test_tls_config();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            configure_stream(&stream).unwrap();
+            let result = negotiate_vnc_tls_with_fallback(
+                stream,
+                RfbVersion::V3_8,
+                &tls,
+                b"password",
+                &AtomicBool::new(false),
+            )?;
+            assert!(matches!(result, ClientStream::Plain(_)));
+            Ok::<(), io::Error>(())
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut offered = [0; 3];
+        client.read_exact(&mut offered).unwrap();
+        assert_eq!(offered, [2, SECURITY_TYPE_VENCRYPT, SECURITY_TYPE_VNC_AUTH]);
+        client.write_all(&[SECURITY_TYPE_VENCRYPT]).unwrap();
+
+        vencrypt_client_version_exchange(&mut client);
+
+        let mut subtype_count = [0; 1];
+        client.read_exact(&mut subtype_count).unwrap();
+        assert_eq!(subtype_count, [2]);
+        let mut offered = [0; 8];
+        client.read_exact(&mut offered).unwrap();
+
+        // A client without X.509 support picks plain VNC authentication.
+        // The VNC auth challenge follows immediately, without the TLS
+        // setup-status byte.
+        client
+            .write_all(&VENCRYPT_SUBTYPE_VNC_AUTH.to_be_bytes())
+            .unwrap();
+        let mut challenge = [0; 16];
+        client.read_exact(&mut challenge).unwrap();
+        client
+            .write_all(&vnc_auth_response(b"password", &challenge).unwrap())
+            .unwrap();
+        let mut result = [0; 4];
+        client.read_exact(&mut result).unwrap();
+        assert_eq!(u32::from_be_bytes(result), 0);
         server.join().unwrap().unwrap();
+    }
+
+    /// Drive the VeNCrypt 0.2 version exchange from the client side.
+    fn vencrypt_client_version_exchange(client: &mut TcpStream) {
+        let mut version = [0; 2];
+        client.read_exact(&mut version).unwrap();
+        assert_eq!(version, [0, 2]);
+        client.write_all(&[0, 2]).unwrap();
+        let mut status = [0; 1];
+        client.read_exact(&mut status).unwrap();
+        assert_eq!(status, [0]);
     }
 
     #[test]
