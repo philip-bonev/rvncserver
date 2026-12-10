@@ -192,6 +192,7 @@ Example configuration:
   "enable_clipboard": false,
   "daemonize": false,
   "log_target": "file",
+  "log_level": "info",
   "log_file": "rvncserver.log",
   "log_max_size": "50MB",
   "log_max_rotations": 10,
@@ -303,7 +304,8 @@ This captures one normalized frame and writes it as a binary PPM file.
   Tight sends each rectangle with the cheapest method that fits its content:
   a solid fill, a palette filter (2 or up to 256 colors), JPEG for
   photographic content when the client advertised a quality level, or
-  compressed pixels through one of its four zlib streams
+  compressed pixels through one of its four zlib streams (see
+  [Tight encoding](#tight-encoding) for the details)
 - DesktopSize pseudo-encoding: resolution changes are announced live and the
   desktop resizes without disconnecting clients that support it
 - All monitor streams selected in the portal are composed into one desktop at
@@ -323,6 +325,61 @@ This captures one normalized frame and writes it as a binary PPM file.
   framebuffer region to preserve correctness
 - Per-peer rate limiting of authentication attempts
 - Clean handling of client disconnects and partial socket reads/writes
+
+### Tight encoding
+
+Tight (RFB encoding type 7) is negotiated like the other encodings: it is
+used when the client offers it and it is not excluded by the `--encodings`
+allowlist. Each rectangle is sent with the cheapest method that fits its
+content, chosen in this order:
+
+- **Fill** — every pixel is the same color: one pixel value follows the
+  control byte and nothing is compressed.
+- **Palette** — 2 to 256 distinct colors: the palette and one index per
+  pixel are compressed on a dedicated zlib stream. Two-color rectangles
+  pack their indices one bit per pixel, most significant bit first, with
+  each row padded to a byte boundary; larger palettes use one byte per
+  pixel.
+- **JPEG** — lossy photographic content. It is used only when the client
+  advertised a quality level, the pixel format is 16 or 32 bits per pixel,
+  the rectangle has more colors than any palette, and its raw data is at
+  least 2 KiB (below that a JPEG frame header outweighs the saving). If
+  the encoded frame would exceed the encoding's compact length limit
+  (about 4 MiB), the rectangle falls back to compressed pixels.
+- **Compressed pixels** — everything else: filtered pixel data compressed
+  on a zlib stream.
+
+Filtering stays deliberately small: the palette filter and a plain copy of
+the pixels are used, and the gradient filter is never emitted, so clients
+never need to implement it. Filtered data shorter than 12 bytes is sent
+uncompressed and without a length prefix, as both sides derive that size
+from the rectangle geometry. Pixel values use the compact three-byte RGB
+`TPIXEL` form exactly when the negotiated format has 32 bits per pixel,
+depth 24, eight bits per color component, and byte-aligned shifts;
+otherwise each value is the full client pixel.
+
+Four persistent zlib streams carry the compressed data — one for
+two-color palette data, one for palettes of up to 256 colors, one for
+unfiltered pixels, and one reserved — so differently shaped rectangles do
+not disturb each other's compression history. Every chunk decodes to
+exactly its own rectangle's data and ends at one zlib sync-flush boundary
+(see the TigerVNC viewer notes under limitations).
+
+The client's pseudo-encodings are honored as hints:
+
+- JPEG quality level (-23 highest to -32 lowest) enables JPEG and picks the
+  lossiness: quality 0-9 maps to JPEG quality 30-93.
+- Compression level (-247 highest to -256 lowest) picks the deflate level
+  for the zlib streams (0-9). A level change rebuilds the streams and tells
+  the client to reset them in the next control byte.
+
+Rectangles are at most 2048 pixels wide, as the encoding requires; wider
+damage rectangles are split into strips before they are sent. Tight
+rectangles work with CopyRect like every other encoding's: when the
+client's known framebuffer already contains the same pixels elsewhere, the
+rectangle is sent as CopyRect instead. The `--compression-level` setting
+applies to the zlib streams when the client does not send its own hint;
+fill and JPEG rectangles do not use it.
 
 ## Current limitations
 
@@ -516,10 +573,12 @@ This captures one normalized frame and writes it as a binary PPM file.
 
 ## Project layout
 
-- `src/main.rs`: entry point, daemon and PID-file lifecycle
-- `src/server.rs`: capture/RFB wiring and shutdown
-- `src/cli.rs`: command-line parsing and validation
-- `src/capture.rs`: portal session and multi-stream PipeWire capture
+- `src/lib.rs`: library root shared with the tests: logging macros and CPU
+  topology helpers used to size worker threads
+- `src/main.rs`: command-line entry point, daemon and PID-file lifecycle
+- `src/server.rs`: application wiring: capture lifecycle and the RFB listener
+- `src/cli.rs`: command-line parsing and validation, JSON configuration
+- `src/capture.rs`: XDG Desktop Portal and multi-stream PipeWire capture
 - `src/composite.rs`: multi-monitor layout and frame composition
 - `src/framebuffer.rs`: frame normalization and the shared latest-frame store
 - `src/cursor.rs`: cursor normalization and state
@@ -533,5 +592,7 @@ This captures one normalized frame and writes it as a binary PPM file.
   - `pixel.rs`: client pixel formats
   - `encoding.rs`: framebuffer update scheduling and encodings
   - `damage.rs`: damage-region accumulation and rectangle math
-  - `hextile.rs`, `tight.rs`, and `zrle.rs`: tile and compression encodings
+  - `hextile.rs`: Hextile tile encoding
+  - `tight.rs`: Tight encoding (fills, palette filters, JPEG, zlib streams)
+  - `zrle.rs`: ZRLE tile encoding
 - `src/error.rs`: application error type
