@@ -946,6 +946,21 @@ fn find_copy_source(
     None
 }
 
+/// Trailing bytes of a zlib stream at a sync-flush boundary: the empty
+/// stored block ends with its inverted length fields.
+const SYNC_FLUSH_MARKER: &[u8] = &[0x00, 0x00, 0xFF, 0xFF];
+
+/// Drop trailing empty sync blocks beyond the first one. Each sync-flush
+/// after the data is drained emits another empty block, and clients must see
+/// exactly one flush boundary at the end of a rectangle's chunk.
+fn trim_redundant_sync_markers(chunk: &mut Vec<u8>) {
+    while chunk.ends_with(&[0x00, 0x00, 0x00, 0xFF, 0xFF])
+        && chunk[..chunk.len() - 5].ends_with(SYNC_FLUSH_MARKER)
+    {
+        chunk.truncate(chunk.len() - 5);
+    }
+}
+
 /// Maximum worker threads used to build encoded rectangle data. Encoding is
 /// split across at most this many threads so a busy session keeps headroom
 /// for capture and the client loop.
@@ -1143,30 +1158,45 @@ impl StreamCompressor {
         const MAX_STEPS: usize = 1_000_000;
         let mut compressed = Vec::new();
         let mut input_offset = 0;
-        let mut fed: usize = 0;
-        let mut decoded: usize = 0;
-        for _ in 0..MAX_STEPS {
+        while input_offset < input.len() {
+            // Feed without flushing: sync-flush calls interleave empty blocks
+            // into the chunk, and clients decode one rectangle per chunk.
             let (consumed, produced) = compress_step(
                 &mut self.compressor,
                 &input[input_offset..],
                 &mut compressed,
                 8192,
-                FlushCompress::Sync,
+                FlushCompress::None,
             )?;
             input_offset = input_offset
                 .checked_add(consumed)
                 .ok_or_else(|| invalid_data("zlib input offset overflows"))?;
-            decoded = decoded
-                .checked_add(self.verify(&compressed[fed..])?)
-                .ok_or_else(|| invalid_data("zlib verify count overflowed"))?;
-            fed = compressed.len();
-            if decoded == input.len() {
+            if consumed == 0 && produced == 0 {
+                return Err(invalid_data("zlib compressor made no progress"));
+            }
+        }
+        // End the chunk at exactly one sync-flush boundary: clients re-bind
+        // their zlib stream at rectangle boundaries (TigerVNC's ZlibInStream
+        // discards its unread state there), so a chunk that ends mid-block
+        // shifts the following decode, and trailing empty blocks beyond the
+        // boundary make that reader drop decoded data.
+        for _ in 0..MAX_STEPS {
+            let (_, produced) = compress_step(
+                &mut self.compressor,
+                &[],
+                &mut compressed,
+                8192,
+                FlushCompress::Sync,
+            )?;
+            trim_redundant_sync_markers(&mut compressed);
+            if compressed.ends_with(SYNC_FLUSH_MARKER) {
+                let decoded = self.verify(&compressed)?;
+                if decoded != input.len() {
+                    return Err(invalid_data("zlib chunk decoded past its input"));
+                }
                 return Ok(compressed);
             }
-            if decoded > input.len() {
-                return Err(invalid_data("zlib chunk decoded past its input"));
-            }
-            if consumed == 0 && produced == 0 {
+            if produced == 0 {
                 return Err(invalid_data("zlib compressor made no progress"));
             }
         }
@@ -1197,6 +1227,19 @@ impl StreamCompressor {
                 .ok_or_else(|| invalid_data("zlib verify offset overflows"))?;
             if consumed == 0 && produced == 0 {
                 return Err(invalid_data("zlib verifier made no progress"));
+            }
+        }
+        // Drain output the inflater already holds: a call may consume its
+        // whole input while the last decoded bytes still wait inside the
+        // inflater, and lagging counts here would make the caller believe
+        // data is still pending when it is not.
+        loop {
+            let produced_before = self.verifier.total_out();
+            self.verifier
+                .decompress(&[], &mut scratch, FlushDecompress::Sync)
+                .map_err(|error| io::Error::other(format!("zlib verify failed: {error}")))?;
+            if self.verifier.total_out() == produced_before {
+                break;
             }
         }
         Ok(usize::try_from(self.verifier.total_out() - output_before)
@@ -1488,6 +1531,14 @@ mod tests {
                 decoded.len() - before,
                 input.len(),
                 "{label}: chunk did not decompress to its own input"
+            );
+            assert!(
+                compressed.ends_with(&[0x00, 0x00, 0xFF, 0xFF]),
+                "{label}: chunk does not end at a sync-flush boundary"
+            );
+            assert!(
+                !compressed[..compressed.len() - 5].ends_with(&[0x00, 0x00, 0xFF, 0xFF]),
+                "{label}: chunk has redundant trailing sync blocks"
             );
         }
     }

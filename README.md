@@ -328,6 +328,13 @@ This captures one normalized frame and writes it as a binary PPM file.
   mode permits plaintext fallback: RFB 3.3 clients use it, and RFB 3.8 clients
   may select it (as security type 2 or as the VeNCrypt `VncAuth` sub-type). Use
   `vencrypt` when TLS must be mandatory. No client certificate is required.
+- Each compressed rectangle chunk ends at exactly one zlib sync-flush
+  boundary and contains all of its rectangle's data. Clients decode one
+  rectangle per chunk and re-bind their zlib stream at rectangle
+  boundaries; TigerVNC's Java viewer additionally drops decoded data when
+  a chunk carries redundant trailing sync blocks (its `ZlibInStream`
+  delivered 376832 of 404950 bytes for one captured rectangle), so the
+  chunking is kept to the conventional single flush per rectangle.
 - The VeNCrypt sub-types `TLSNone`, `TLSVnc`, and `TLSPlain` use anonymous TLS
   cipher suites (`TLS_ECDH_anon`/`TLS_DH_anon`), which the server's TLS library
   does not implement, so they are never offered. A client whose enabled
