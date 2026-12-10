@@ -335,7 +335,11 @@ This captures one normalized frame and writes it as a binary PPM file.
   not encrypt session traffic.
 - VeNCrypt requires RFB 3.8; plaintext VNC Authentication also supports RFB 3.3.
 - macOS Screen Sharing works as a client with VNC Authentication. It does not
-  implement VeNCrypt, so use `--auth vnc` with it.
+  implement VeNCrypt, so use `--auth vnc` with it. It does not synchronize the
+  clipboard: the server implements the plain RFB `ClientCutText`/`ServerCutText`
+  messages, and this client exchanges no clipboard text through them (observed
+  with macOS Screen Sharing in December 2026). Clipboard sharing requires a
+  client that uses the plain RFB clipboard messages, such as TigerVNC.
 - VeNCrypt X509Plain client compatibility varies; use a client that supports
   this subtype. Authentication attempts are
   rate-limited: five failures within a minute lock the peer out for five
@@ -446,7 +450,14 @@ This captures one normalized frame and writes it as a binary PPM file.
 - macOS Screen Sharing is the primary test client. Framebuffer updates,
   keyboard and pointer input (including modifiers and special keys), and
   connection handling were exercised through it — including sustained
-  day-to-day development done over the VNC session itself.
+  day-to-day development done over the VNC session itself. It connects with
+  VNC Authentication over the RFB 3.3 plaintext path and does not exchange
+  clipboard text with this server in either direction.
+- TigerVNC Java viewer v1.16.2 (20260326) was verified in December 2026
+  against `auth_mode: "vnc"` with TLS configured: RFB 3.8, VeNCrypt with the
+  `X509Vnc` sub-type, and — with X.509 and anonymous TLS disabled in the
+  viewer's options — VeNCrypt with the plain `VncAuth` sub-type. Keyboard and
+  pointer input and bidirectional text clipboard work in both configurations.
 - Steam with several games was played through the session, exercising
   full-motion content and keyboard input under load. Capture and a full
   1920x1080 Raw framebuffer update were also verified with a local RFB
