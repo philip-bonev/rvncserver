@@ -504,7 +504,8 @@ This captures one normalized frame and writes it as a binary PPM file.
   replayed through the viewer's own `TightDecoder` classes and decode to
   pixels identical to the source frame for every lossless method. Tight was
   also exercised live in a desktop session in December 2026 (v1.10.0) with
-  this viewer.
+  this viewer, as was ZRLE (the encoding this server offered before Tight);
+  both passed their live checks.
 - Steam with several games was played through the session, exercising
   full-motion content and keyboard input under load. Capture and a full
   1920x1080 Raw framebuffer update were also verified with a local RFB
