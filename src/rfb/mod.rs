@@ -1144,6 +1144,278 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    /// Drive a full session and validate that a multi-tile ZRLE update is
+    /// well formed: every rectangle's chunk decompresses to tile data that
+    /// the reference tile walk consumes exactly. A mismatch here is what a
+    /// client reports as a decode failure or "EndOfStream" mid-update.
+    #[test]
+    fn sends_a_well_formed_zrle_update_for_a_multi_tile_frame() {
+        let width = 512u32;
+        let height = 384u32;
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let mut seed = 0x1234_5678u32;
+        for y in 0..height {
+            for x in 0..width {
+                let i = ((y * width + x) * 4) as usize;
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if (x / 48 + y / 48) % 3 == 0 {
+                    pixels[i] = (seed >> 24) as u8;
+                    pixels[i + 1] = (seed >> 16) as u8;
+                    pixels[i + 2] = (seed >> 8) as u8;
+                } else {
+                    let value = (((x / 64 + y / 64) % 2) * 0xAA) as u8;
+                    pixels[i] = value;
+                    pixels[i + 1] = value;
+                    pixels[i + 2] = value;
+                }
+                pixels[i + 3] = 0xFF;
+            }
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let store = Arc::new(FrameStore::new());
+        store.publish(Arc::new(Frame::new(width, height, pixels.clone()).unwrap()));
+        store.publish_cursor(crate::cursor::CursorUpdate {
+            position: Some((120, 90)),
+            shape: Some(crate::cursor::CursorShape {
+                width: 16,
+                height: 16,
+                hotspot: (1, 1),
+                pixels: Arc::new(vec![0x80; 16 * 16 * 4]),
+            }),
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel(16);
+        let (remote_clipboard_tx, _remote_clipboard_rx) = tokio::sync::mpsc::channel(16);
+        let server_store = Arc::clone(&store);
+        let server_shutdown = Arc::clone(&shutdown);
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            configure_stream(&stream).unwrap();
+            let (_clipboard_tx, mut clipboard_rx) = tokio::sync::broadcast::channel(1);
+            let result = handle_client(
+                stream,
+                &server_store,
+                &RfbConfig {
+                    width: width as u16,
+                    height: height as u16,
+                    name: "test".to_string(),
+                    input_enabled: false,
+                    cursor_enabled: true,
+                    clipboard_enabled: false,
+                    max_clients: 4,
+                    encodings: None,
+                    client_timeout: Duration::ZERO,
+                    handshake_timeout: Duration::from_secs(60),
+                    compression_level: 1,
+                    authentication: None,
+                },
+                &server_shutdown,
+                Some(&input_tx),
+                Some(&remote_clipboard_tx),
+                &mut clipboard_rx,
+                None,
+                &AuthLimiter::new(),
+            );
+            if let Err(error) = result {
+                eprintln!("SERVER SIDE ERROR: {error:?}");
+            }
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+
+        // Version, "None" security, shared-flag, and ServerInit.
+        let mut version = [0u8; 12];
+        client.read_exact(&mut version).unwrap();
+        client.write_all(RFB_VERSION).unwrap();
+        let mut security = [0u8; 2];
+        client.read_exact(&mut security).unwrap();
+        assert_eq!(security, [1, 1]);
+        client.write_all(&[1]).unwrap();
+        let mut security_result = [0u8; 4];
+        client.read_exact(&mut security_result).unwrap();
+        client.write_all(&[1]).unwrap();
+        let mut server_init = [0u8; 24];
+        client.read_exact(&mut server_init).unwrap();
+        let name_len = u32::from_be_bytes(server_init[20..24].try_into().unwrap()) as usize;
+        let mut name = vec![0u8; name_len];
+        client.read_exact(&mut name).unwrap();
+
+        // Ask for ZRLE (plus CopyRect and cursor shape) and request the
+        // whole framebuffer.
+        let mut set_encodings = vec![2u8, 0, 0, 3];
+        set_encodings.extend_from_slice(&16i32.to_be_bytes()); // ZRLE
+        set_encodings.extend_from_slice(&1i32.to_be_bytes()); // CopyRect
+        set_encodings.extend_from_slice(&(-239i32).to_be_bytes()); // cursor shape
+        client.write_all(&set_encodings).unwrap();
+        let mut request = vec![3u8, 0];
+        request.extend_from_slice(&0u16.to_be_bytes());
+        request.extend_from_slice(&0u16.to_be_bytes());
+        request.extend_from_slice(&(width as u16).to_be_bytes());
+        request.extend_from_slice(&(height as u16).to_be_bytes());
+        client.write_all(&request).unwrap();
+
+        let mut decompressor = flate2::Decompress::new(true);
+        let mut decoded = Vec::new();
+        validate_update(&mut client, &mut decompressor, &mut decoded);
+
+        // Stream incremental updates after frame changes, repeating
+        // SetEncodings in between the way an encoding-quality change does.
+        for round in 0..3u32 {
+            let mut changed = pixels.clone();
+            let patch_x = (round as usize * 97) % (width as usize - 100);
+            let patch_y = (round as usize * 53) % (height as usize - 100);
+            for y in patch_y..patch_y + 100 {
+                for x in patch_x..patch_x + 100 {
+                    let i = (y * width as usize + x) * 4;
+                    changed[i] ^= 0xFF;
+                    changed[i + 1] ^= 0x55;
+                }
+            }
+            store.publish(Arc::new(Frame::new(width, height, changed).unwrap()));
+
+            let mut set_encodings = vec![2u8, 0, 0, 2];
+            set_encodings.extend_from_slice(&16i32.to_be_bytes());
+            set_encodings.extend_from_slice(&1i32.to_be_bytes());
+            client.write_all(&set_encodings).unwrap();
+
+            let mut request = vec![3u8, 1];
+            request.extend_from_slice(&0u16.to_be_bytes());
+            request.extend_from_slice(&0u16.to_be_bytes());
+            request.extend_from_slice(&(width as u16).to_be_bytes());
+            request.extend_from_slice(&(height as u16).to_be_bytes());
+            client.write_all(&request).unwrap();
+
+            validate_update(&mut client, &mut decompressor, &mut decoded);
+        }
+
+        drop(client);
+        server.join().unwrap();
+    }
+
+    /// Read one FramebufferUpdate and validate every rectangle in it:
+    /// ZRLE chunks must decompress to exactly their tile structure, cursor
+    /// and CopyRect rectangles must carry their fixed payloads.
+    fn validate_update(
+        client: &mut TcpStream,
+        decompressor: &mut flate2::Decompress,
+        decoded: &mut Vec<u8>,
+    ) {
+        let mut header = [0u8; 4];
+        client.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0, "expected a FramebufferUpdate");
+        let rect_count = u16::from_be_bytes([header[2], header[3]]);
+        for _ in 0..rect_count {
+            let mut rect = [0u8; 12];
+            client.read_exact(&mut rect).unwrap();
+            let rect_width = u16::from_be_bytes([rect[4], rect[5]]) as usize;
+            let rect_height = u16::from_be_bytes([rect[6], rect[7]]) as usize;
+            let encoding = i32::from_be_bytes(rect[8..12].try_into().unwrap());
+            if encoding == 16 {
+                let mut length = [0u8; 4];
+                client.read_exact(&mut length).unwrap();
+                let length = u32::from_be_bytes(length) as usize;
+                let mut chunk = vec![0u8; length];
+                client.read_exact(&mut chunk).unwrap();
+                let before = decoded.len();
+                decoded.reserve(rect_width * rect_height * 3 + 64);
+                decompressor
+                    .decompress_vec(&chunk, &mut *decoded, flate2::FlushDecompress::Sync)
+                    .unwrap();
+                let consumed = walk_zrle_tiles(&decoded[before..], rect_width, rect_height, 3)
+                    .expect("ZRLE tile data is not self-consistent");
+                assert_eq!(
+                    consumed,
+                    decoded.len() - before,
+                    "ZRLE chunk decoded more or less than its tile data"
+                );
+            } else if encoding == -239 {
+                let payload = rect_width * rect_height * 4 + ((rect_width + 7) / 8) * rect_height;
+                let mut cursor = vec![0u8; payload];
+                client.read_exact(&mut cursor).unwrap();
+            } else if encoding == 1 {
+                let mut source = [0u8; 4];
+                client.read_exact(&mut source).unwrap();
+            } else {
+                panic!("unexpected rectangle encoding {encoding}");
+            }
+        }
+    }
+
+    /// Consume one ZRLE rectangle's tile data with the reference decoder's
+    /// structure (TigerVNC's ZRLEDecoder) and return the consumed bytes.
+    fn walk_zrle_tiles(data: &[u8], width: usize, height: usize, cps: usize) -> Option<usize> {
+        let mut pos = 0usize;
+        for tile_y in (0..height).step_by(64) {
+            let th = (height - tile_y).min(64);
+            for tile_x in (0..width).step_by(64) {
+                let tw = (width - tile_x).min(64);
+                let mode = *data.get(pos)?;
+                pos += 1;
+                let rle = mode & 128 != 0;
+                let pal = (mode & 127) as usize;
+                pos += pal * cps;
+                if pal == 1 {
+                    continue;
+                }
+                if !rle {
+                    if pal == 0 {
+                        pos += tw * th * cps;
+                    } else {
+                        let bits = if pal == 2 {
+                            1
+                        } else if pal <= 4 {
+                            2
+                        } else if pal <= 16 {
+                            4
+                        } else {
+                            8
+                        };
+                        for _ in 0..th {
+                            pos += (tw * bits + 7) / 8;
+                        }
+                    }
+                    if pos > data.len() {
+                        return None;
+                    }
+                } else {
+                    let area = tw * th;
+                    let mut got = 0usize;
+                    while got < area {
+                        if pal == 0 {
+                            pos += cps;
+                        } else {
+                            let index = *data.get(pos)? as usize;
+                            pos += 1;
+                            if index & 128 == 0 {
+                                got += 1;
+                                continue;
+                            }
+                        }
+                        got += 1;
+                        loop {
+                            let byte = *data.get(pos)? as usize;
+                            pos += 1;
+                            got += byte;
+                            if byte != 255 {
+                                break;
+                            }
+                        }
+                        if got > area {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        Some(pos)
+    }
+
     #[test]
     fn accepts_rfb_38_and_sends_raw_update() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
