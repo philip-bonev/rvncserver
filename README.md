@@ -502,7 +502,9 @@ This captures one normalized frame and writes it as a binary PPM file.
   pointer input and bidirectional text clipboard work in both configurations.
   Tight rectangles (fill, palette, JPEG, and compressed-pixel methods) were
   replayed through the viewer's own `TightDecoder` classes and decode to
-  pixels identical to the source frame for every lossless method.
+  pixels identical to the source frame for every lossless method. Tight was
+  also exercised live in a desktop session in December 2026 (v1.10.0) with
+  this viewer.
 - Steam with several games was played through the session, exercising
   full-motion content and keyboard input under load. Capture and a full
   1920x1080 Raw framebuffer update were also verified with a local RFB
