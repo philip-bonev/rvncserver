@@ -946,6 +946,27 @@ fn find_copy_source(
     None
 }
 
+/// Maximum worker threads used to build encoded rectangle data. Encoding is
+/// split across at most this many threads so a busy session keeps headroom
+/// for capture and the client loop.
+const MAX_ENCODING_WORKERS: usize = 4;
+
+/// Worker count for splitting encoding work across threads: at most one
+/// worker per `min_per_worker` work items so small pieces stay inline, at
+/// most [`MAX_ENCODING_WORKERS`], and never more than the core count minus
+/// one.
+pub(super) fn encoding_workers(work_items: usize, min_per_worker: usize) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    let by_cores = cores.saturating_sub(1).clamp(1, MAX_ENCODING_WORKERS);
+    let by_work = work_items / min_per_worker.max(1);
+    by_cores.min(by_work.max(1))
+}
+
+/// Minimum pixel rows per worker when encoding a Zlib rectangle.
+const MIN_PIXEL_ROWS_PER_WORKER: usize = 64;
+
 fn encode_rectangle_pixels(
     view: &FrameView<'_>,
     rectangle: DamageRect,
@@ -986,13 +1007,96 @@ fn encode_rectangle_pixels(
         }
         return Ok(pixels);
     }
-    for y in rectangle.y..rectangle.y + rectangle.height {
-        for x in rectangle.x..rectangle.x + rectangle.width {
-            let bgra = view.pixel(x, y)?;
-            pixels.extend_from_slice(&pixel_format.encode(&bgra)[..bytes_per_pixel]);
+    let y_begin = rectangle.y;
+    let y_end = rectangle.y + rectangle.height;
+    let workers = encoding_workers(rectangle.height as usize, MIN_PIXEL_ROWS_PER_WORKER);
+    if workers <= 1 {
+        pixels.extend_from_slice(&encode_pixel_rows(
+            view,
+            rectangle,
+            pixel_format,
+            bytes_per_pixel,
+            y_begin,
+            y_end,
+        )?);
+        return Ok(pixels);
+    }
+    pixels.extend_from_slice(&encode_pixel_rows_parallel(
+        view,
+        rectangle,
+        pixel_format,
+        bytes_per_pixel,
+        y_begin,
+        y_end,
+        workers,
+    )?);
+    Ok(pixels)
+}
+
+/// Encode the pixel rows `[y_start, y_stop)` of `rectangle` into the wire
+/// pixel format, splitting the rows across `workers` threads. The row blocks
+/// are built independently and reassembled in order, so the result is
+/// identical to the serial build.
+fn encode_pixel_rows_parallel(
+    view: &FrameView<'_>,
+    rectangle: DamageRect,
+    pixel_format: PixelFormat,
+    bytes_per_pixel: usize,
+    y_start: u32,
+    y_stop: u32,
+    workers: usize,
+) -> io::Result<Vec<u8>> {
+    let rows = y_stop - y_start;
+    let chunk_rows = (rows as usize).div_ceil(workers);
+    let mut ordered: Vec<Option<Vec<u8>>> = (0..workers).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for (index, chunk_start) in (y_start..y_stop).step_by(chunk_rows).enumerate() {
+            let chunk_stop = chunk_start.saturating_add(chunk_rows as u32).min(y_stop);
+            let sender = sender.clone();
+            scope.spawn(move || {
+                let rows = encode_pixel_rows(
+                    view,
+                    rectangle,
+                    pixel_format,
+                    bytes_per_pixel,
+                    chunk_start,
+                    chunk_stop,
+                );
+                let _ = sender.send((index, rows));
+            });
         }
+        drop(sender);
+        for (index, rows) in receiver {
+            ordered[index] = Some(rows?);
+        }
+        Ok::<(), io::Error>(())
+    })?;
+    let mut pixels = Vec::new();
+    for block in ordered.into_iter().flatten() {
+        pixels.extend_from_slice(&block);
     }
     Ok(pixels)
+}
+
+/// Encode the pixel rows `[y_start, y_stop)` of `rectangle` into the wire
+/// pixel format.
+fn encode_pixel_rows(
+    view: &FrameView<'_>,
+    rectangle: DamageRect,
+    pixel_format: PixelFormat,
+    bytes_per_pixel: usize,
+    y_start: u32,
+    y_stop: u32,
+) -> io::Result<Vec<u8>> {
+    let mut rows = Vec::new();
+    for y in y_start..y_stop {
+        for x in rectangle.x..rectangle.x + rectangle.width {
+            let bgra = view.pixel(x, y)?;
+            rows.extend_from_slice(&pixel_format.encode(&bgra)[..bytes_per_pixel]);
+        }
+    }
+    Ok(rows)
 }
 
 fn send_zlib_rectangle(
@@ -1386,6 +1490,50 @@ mod tests {
                 "{label}: chunk did not decompress to its own input"
             );
         }
+    }
+
+    /// The parallel row build must produce byte-identical output to the
+    /// serial one, in the same order, or the wire stream would change.
+    #[test]
+    fn parallel_and_serial_pixel_rows_match() {
+        let width = 640u32;
+        let height = 400u32;
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        let mut seed = 0x5EEDu32;
+        for y in 0..height {
+            for x in 0..width {
+                let i = ((y * width + x) * 4) as usize;
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                data[i] = (seed >> 24) as u8;
+                data[i + 1] = (seed >> 16) as u8;
+                data[i + 2] = (seed >> 8) as u8;
+                data[i + 3] = 0xFF;
+            }
+        }
+        let frame = Frame::new(width, height, data).unwrap();
+        let view = FrameView::plain(&frame);
+        // A 16-bit format forces the per-pixel path that the row split
+        // applies to (the BGRA layout fast path is a plain copy).
+        let pf = PixelFormat {
+            bits_per_pixel: 16,
+            depth: 16,
+            big_endian: false,
+            red_max: 31,
+            green_max: 63,
+            blue_max: 31,
+            red_shift: 11,
+            green_shift: 5,
+            blue_shift: 0,
+        };
+        let rect = DamageRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let serial = encode_pixel_rows(&view, rect, pf, 2, 0, height).unwrap();
+        let parallel = encode_pixel_rows_parallel(&view, rect, pf, 2, 0, height, 4).unwrap();
+        assert_eq!(serial, parallel);
     }
 
     /// Feeds scripted request bytes to the handlers and records their output.

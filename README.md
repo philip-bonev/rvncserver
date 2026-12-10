@@ -447,6 +447,14 @@ This captures one normalized frame and writes it as a binary PPM file.
   and about 27% of one core while clients receive full-rate frames. The
   DMA-BUF fallback has not been exercised against a producer that refuses
   shared-memory buffers.
+- The per-client encoding path was measured with one client on a 10-core
+  machine (release build). A 1920x1080 desktop-content update cost about
+  24 ms to build as ZRLE tiles and under 1 ms to compress; noisy
+  full-motion content is compression-bound instead (about 165 ms per full
+  frame at the default compression level). Tile building is split across
+  up to four threads, which brought a full desktop update from about
+  31 ms to about 10 ms. The per-chunk decompression that proves each
+  compressed chunk self-contained costs about 2% of compression time.
 - macOS Screen Sharing is the primary test client. Framebuffer updates,
   keyboard and pointer input (including modifiers and special keys), and
   connection handling were exercised through it — including sustained

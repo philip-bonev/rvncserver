@@ -24,7 +24,7 @@ use std::sync::atomic::AtomicBool;
 
 use crate::framebuffer::DamageRect;
 
-use super::encoding::{FrameView, StreamCompressor};
+use super::encoding::{FrameView, StreamCompressor, encoding_workers};
 use super::pixel::PixelFormat;
 use super::{invalid_data, write_all_interruptible};
 
@@ -32,6 +32,17 @@ use super::{invalid_data, write_all_interruptible};
 const MAX_RLE_PALETTE: usize = 127;
 /// Packed palette subencodings (2-16) allow at most 16 palette entries.
 const MAX_PACKED_PALETTE: usize = 16;
+
+/// One 64x64 (or smaller, at the edges) tile of a ZRLE rectangle.
+struct TileJob {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Minimum tiles per worker when encoding a ZRLE rectangle.
+const MIN_TILES_PER_WORKER: usize = 16;
 
 pub(super) fn send_zrle_rectangle(
     stream: &mut (impl Read + Write),
@@ -64,23 +75,24 @@ pub(super) fn send_zrle_rectangle(
         .and_then(|pixels| pixels.checked_mul(c_pixel_size))
         .and_then(|bytes| bytes.checked_add(tile_count as usize))
         .ok_or_else(|| invalid_data("ZRLE rectangle size overflows"))?;
-    let mut raw = Vec::new();
-    raw.try_reserve_exact(capacity)
-        .map_err(|error| io::Error::other(format!("could not allocate ZRLE rectangle: {error}")))?;
-
+    let mut jobs = Vec::new();
     for tile_y in (rectangle.y..bottom).step_by(64) {
         let tile_height = (bottom - tile_y).min(64);
         for tile_x in (rectangle.x..right).step_by(64) {
             let tile_width = (right - tile_x).min(64);
-            let mut pixels = Vec::with_capacity(tile_width as usize * tile_height as usize);
-            for y in tile_y..tile_y + tile_height {
-                for x in tile_x..tile_x + tile_width {
-                    let bgra = view.pixel(x, y)?;
-                    pixels.push(pixel_format.encode_zrle(&bgra));
-                }
-            }
-            encode_tile(&mut raw, &pixels, tile_width, c_pixel_size);
+            jobs.push(TileJob {
+                x: tile_x,
+                y: tile_y,
+                width: tile_width,
+                height: tile_height,
+            });
         }
+    }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(capacity)
+        .map_err(|error| io::Error::other(format!("could not allocate ZRLE rectangle: {error}")))?;
+    for block in build_zrle_tiles(view, &jobs, pixel_format, c_pixel_size)? {
+        raw.extend_from_slice(&block);
     }
 
     let compressed = compressor.compress_sync(&raw)?;
@@ -89,6 +101,81 @@ pub(super) fn send_zrle_rectangle(
         .map_err(|_| invalid_data("compressed ZRLE rectangle exceeds RFB limit"))?;
     write_all_interruptible(stream, &compressed_len.to_be_bytes(), shutdown)?;
     write_all_interruptible(stream, &compressed, shutdown)
+}
+
+/// Encode the tiles of one rectangle in stream order.
+fn build_zrle_tiles(
+    view: &FrameView<'_>,
+    jobs: &[TileJob],
+    pixel_format: PixelFormat,
+    c_pixel_size: usize,
+) -> io::Result<Vec<Vec<u8>>> {
+    build_zrle_tiles_with(
+        view,
+        jobs,
+        pixel_format,
+        c_pixel_size,
+        encoding_workers(jobs.len(), MIN_TILES_PER_WORKER),
+    )
+}
+
+/// Encode the tiles with an explicit worker count. The tile blocks are built
+/// independently and reassembled in order, so the result is identical for any
+/// worker count.
+fn build_zrle_tiles_with(
+    view: &FrameView<'_>,
+    jobs: &[TileJob],
+    pixel_format: PixelFormat,
+    c_pixel_size: usize,
+    workers: usize,
+) -> io::Result<Vec<Vec<u8>>> {
+    if workers <= 1 {
+        return jobs
+            .iter()
+            .map(|job| encode_zrle_tile(view, job, pixel_format, c_pixel_size))
+            .collect();
+    }
+    let chunk_len = jobs.len().div_ceil(workers);
+    let mut ordered: Vec<Option<Vec<Vec<u8>>>> = (0..workers).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for (index, chunk) in jobs.chunks(chunk_len).enumerate() {
+            let sender = sender.clone();
+            scope.spawn(move || {
+                let blocks: io::Result<Vec<Vec<u8>>> = chunk
+                    .iter()
+                    .map(|job| encode_zrle_tile(view, job, pixel_format, c_pixel_size))
+                    .collect();
+                let _ = sender.send((index, blocks));
+            });
+        }
+        drop(sender);
+        for (index, blocks) in receiver {
+            ordered[index] = Some(blocks?);
+        }
+        Ok::<(), io::Error>(())
+    })?;
+    Ok(ordered.into_iter().flatten().flatten().collect())
+}
+
+/// Encode one tile: pixel scan, palette and run analysis, and the smallest
+/// subencoding.
+fn encode_zrle_tile(
+    view: &FrameView<'_>,
+    job: &TileJob,
+    pixel_format: PixelFormat,
+    c_pixel_size: usize,
+) -> io::Result<Vec<u8>> {
+    let mut pixels = Vec::with_capacity(job.width as usize * job.height as usize);
+    for y in job.y..job.y + job.height {
+        for x in job.x..job.x + job.width {
+            let bgra = view.pixel(x, y)?;
+            pixels.push(pixel_format.encode_zrle(&bgra));
+        }
+    }
+    let mut block = Vec::new();
+    encode_tile(&mut block, &pixels, job.width, c_pixel_size);
+    Ok(block)
 }
 
 /// The ZRLE tile subencodings.
@@ -285,6 +372,55 @@ mod tests {
     use std::io::{Cursor, Read};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
+
+    /// The parallel tile build must produce byte-identical blocks to the
+    /// serial one, in the same order, or the wire stream would change.
+    #[test]
+    fn parallel_and_serial_tile_builds_match() {
+        let width = 512u32;
+        let height = 384u32;
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        let mut seed = 0xDECAFu32;
+        for y in 0..height {
+            for x in 0..width {
+                let i = ((y * width + x) * 4) as usize;
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Mixed content: flat areas with noise patches.
+                if (x / 48 + y / 48) % 3 == 0 {
+                    data[i] = (seed >> 24) as u8;
+                    data[i + 1] = (seed >> 16) as u8;
+                    data[i + 2] = (seed >> 8) as u8;
+                } else {
+                    let value = ((x / 64 + y / 64) % 2 * 0xAA) as u8;
+                    data[i] = value;
+                    data[i + 1] = value;
+                    data[i + 2] = value;
+                }
+                data[i + 3] = 0xFF;
+            }
+        }
+        let frame = Frame::new(width, height, data).unwrap();
+        let view = FrameView::new(&frame, None);
+        let pf = PixelFormat::DEFAULT;
+        let c_pixel_size = pf.zrle_bytes_per_pixel();
+
+        let mut jobs = Vec::new();
+        for tile_y in (0..height).step_by(64) {
+            for tile_x in (0..width).step_by(64) {
+                jobs.push(TileJob {
+                    x: tile_x,
+                    y: tile_y,
+                    width: (width - tile_x).min(64),
+                    height: (height - tile_y).min(64),
+                });
+            }
+        }
+
+        let serial = build_zrle_tiles_with(&view, &jobs, pf, c_pixel_size, 1).unwrap();
+        let parallel = build_zrle_tiles_with(&view, &jobs, pf, c_pixel_size, 4).unwrap();
+        assert_eq!(serial.len(), jobs.len());
+        assert_eq!(serial, parallel);
+    }
 
     #[test]
     fn zrle_encodes_raw_tiles_in_one_persistent_zlib_stream() {
