@@ -18,10 +18,7 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use flate2::{Compress, FlushCompress, Status};
-
-#[cfg(test)]
-use flate2::Compression;
+use flate2::{Compress, Compression, FlushCompress, FlushDecompress};
 
 use crate::cli::RfbEncoding;
 use crate::framebuffer::{DamageRect, Frame, FrameDamage, FrameStore};
@@ -112,8 +109,8 @@ pub(super) struct ClientUpdateState {
     /// allows one immediately. Cleared when the framebuffer is invalidated
     /// by a desktop resize, which only the compositor can cause.
     pub(super) full_refresh_allowed_at: Option<Instant>,
-    pub(super) zrle_compressor: Compress,
-    pub(super) zlib_compressor: Compress,
+    pub(super) zrle_compressor: StreamCompressor,
+    pub(super) zlib_compressor: StreamCompressor,
     pub(super) client_pixels: Option<Vec<[u8; 4]>>,
     pub(super) cursor_enabled: bool,
     pub(super) rich_cursor_enabled: bool,
@@ -1003,59 +1000,133 @@ fn send_zlib_rectangle(
     view: &FrameView<'_>,
     rectangle: DamageRect,
     pixel_format: PixelFormat,
-    compressor: &mut Compress,
+    compressor: &mut StreamCompressor,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
     let pixels = encode_rectangle_pixels(view, rectangle, pixel_format)?;
-    let compressed = compress_sync(compressor, &pixels)?;
+    let compressed = compressor.compress_sync(&pixels)?;
     let length = u32::try_from(compressed.len())
         .map_err(|_| invalid_data("compressed Zlib rectangle exceeds RFB limit"))?;
     write_all_interruptible(stream, &length.to_be_bytes(), shutdown)?;
     write_all_interruptible(stream, &compressed, shutdown)
 }
 
-pub(super) fn compress_sync(compressor: &mut Compress, input: &[u8]) -> io::Result<Vec<u8>> {
-    compress_sync_with_buffer_size(compressor, input, 8192)
+/// A persistent zlib stream that compresses one RFB rectangle per call.
+///
+/// Each call's chunk must decode to exactly its own input: the RFB length
+/// prefix bounds the bytes the client reads per rectangle, so compressed
+/// bytes deferred to a later call leave the client's decode short of data
+/// (TigerVNC then reports "EndOfStream" and drops the connection). The
+/// compression backend (miniz_oxide) buffers input internally and does not
+/// report when a flush has emitted everything — flate2's own writer works
+/// around the same problem by guessing — so this type keeps a decompressor
+/// that mirrors the client's and treats "the chunk decodes to its input" as
+/// the completion signal.
+pub(super) struct StreamCompressor {
+    compressor: Compress,
+    verifier: flate2::Decompress,
 }
 
-fn compress_sync_with_buffer_size(
+impl StreamCompressor {
+    pub(super) fn new(compression: Compression) -> Self {
+        Self {
+            compressor: Compress::new(compression, true),
+            verifier: flate2::Decompress::new(true),
+        }
+    }
+
+    pub(super) fn compress_sync(&mut self, input: &[u8]) -> io::Result<Vec<u8>> {
+        const MAX_STEPS: usize = 1_000_000;
+        let mut compressed = Vec::new();
+        let mut input_offset = 0;
+        let mut fed: usize = 0;
+        let mut decoded: usize = 0;
+        for _ in 0..MAX_STEPS {
+            let (consumed, produced) = compress_step(
+                &mut self.compressor,
+                &input[input_offset..],
+                &mut compressed,
+                8192,
+                FlushCompress::Sync,
+            )?;
+            input_offset = input_offset
+                .checked_add(consumed)
+                .ok_or_else(|| invalid_data("zlib input offset overflows"))?;
+            decoded = decoded
+                .checked_add(self.verify(&compressed[fed..])?)
+                .ok_or_else(|| invalid_data("zlib verify count overflowed"))?;
+            fed = compressed.len();
+            if decoded == input.len() {
+                return Ok(compressed);
+            }
+            if decoded > input.len() {
+                return Err(invalid_data("zlib chunk decoded past its input"));
+            }
+            if consumed == 0 && produced == 0 {
+                return Err(invalid_data("zlib compressor made no progress"));
+            }
+        }
+        Err(invalid_data("zlib compression did not converge"))
+    }
+
+    /// Decompress `bytes` through the verifier and return how many output
+    /// bytes they produced.
+    ///
+    /// Every fed byte must be consumed before returning: skipping an
+    /// unconsumed byte would desynchronize the verifier from the stream and
+    /// make it decode different data than the client will.
+    fn verify(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let output_before = self.verifier.total_out();
+        let mut scratch = vec![0u8; 8192];
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let input_before = self.verifier.total_in();
+            let produced_before = self.verifier.total_out();
+            self.verifier
+                .decompress(&bytes[offset..], &mut scratch, FlushDecompress::Sync)
+                .map_err(|error| io::Error::other(format!("zlib verify failed: {error}")))?;
+            let consumed = usize::try_from(self.verifier.total_in() - input_before)
+                .map_err(|_| invalid_data("zlib verifier input count overflowed"))?;
+            let produced = self.verifier.total_out() - produced_before;
+            offset = offset
+                .checked_add(consumed)
+                .ok_or_else(|| invalid_data("zlib verify offset overflows"))?;
+            if consumed == 0 && produced == 0 {
+                return Err(invalid_data("zlib verifier made no progress"));
+            }
+        }
+        Ok(usize::try_from(self.verifier.total_out() - output_before)
+            .map_err(|_| invalid_data("zlib verifier output count overflowed"))?)
+    }
+}
+
+/// One compression call; appends the produced bytes and returns how much
+/// input was consumed and how much output was produced.
+fn compress_step(
     compressor: &mut Compress,
     input: &[u8],
+    compressed: &mut Vec<u8>,
     buffer_size: usize,
-) -> io::Result<Vec<u8>> {
-    if buffer_size == 0 {
-        return Err(invalid_data("zlib output buffer cannot be empty"));
+    flush: FlushCompress,
+) -> io::Result<(usize, usize)> {
+    let mut output = vec![0u8; buffer_size];
+    let input_before = compressor.total_in();
+    let output_before = compressor.total_out();
+    compressor
+        .compress(input, &mut output, flush)
+        .map_err(|error| io::Error::other(format!("zlib compression failed: {error}")))?;
+    let consumed = usize::try_from(compressor.total_in() - input_before)
+        .map_err(|_| invalid_data("zlib compressor input count overflowed"))?;
+    let produced = usize::try_from(compressor.total_out() - output_before)
+        .map_err(|_| invalid_data("zlib compressor output count overflowed"))?;
+    if produced > output.len() {
+        return Err(invalid_data("zlib compressor exceeded its output buffer"));
     }
-    let mut compressed = Vec::new();
-    let mut input_offset = 0;
-    loop {
-        let mut output = vec![0u8; buffer_size];
-        let input_before = compressor.total_in();
-        let output_before = compressor.total_out();
-        let status = compressor
-            .compress(&input[input_offset..], &mut output, FlushCompress::Sync)
-            .map_err(|error| io::Error::other(format!("zlib compression failed: {error}")))?;
-        let consumed = usize::try_from(compressor.total_in() - input_before)
-            .map_err(|_| invalid_data("zlib compressor input count overflowed"))?;
-        input_offset = input_offset
-            .checked_add(consumed)
-            .ok_or_else(|| invalid_data("zlib input offset overflows"))?;
-        let produced = usize::try_from(compressor.total_out() - output_before)
-            .map_err(|_| invalid_data("zlib compressor output count overflowed"))?;
-        if produced > output.len() {
-            return Err(invalid_data("zlib compressor exceeded its output buffer"));
-        }
-        compressed.try_reserve(produced).map_err(|error| {
-            io::Error::other(format!("could not allocate compressed rectangle: {error}"))
-        })?;
-        compressed.extend_from_slice(&output[..produced]);
-        if input_offset == input.len() && status == Status::Ok && produced < output.len() {
-            return Ok(compressed);
-        }
-        if consumed == 0 && produced == 0 {
-            return Err(invalid_data("zlib compressor made no progress"));
-        }
-    }
+    compressed.try_reserve(produced).map_err(|error| {
+        io::Error::other(format!("could not allocate compressed rectangle: {error}"))
+    })?;
+    compressed.extend_from_slice(&output[..produced]);
+    Ok((consumed, produced))
 }
 
 pub(super) fn frame_pixel(frame: &Frame, x: u32, y: u32) -> io::Result<[u8; 4]> {
@@ -1218,8 +1289,8 @@ pub(crate) fn test_update_state(encoding: Encoding, copy_rect_enabled: bool) -> 
         pending_damage: Vec::new(),
         pending_update: None,
         full_refresh_allowed_at: None,
-        zrle_compressor: Compress::new(Compression::default(), true),
-        zlib_compressor: Compress::new(Compression::default(), true),
+        zrle_compressor: StreamCompressor::new(Compression::default()),
+        zlib_compressor: StreamCompressor::new(Compression::default()),
         client_pixels: None,
         cursor_enabled: false,
         rich_cursor_enabled: false,
@@ -1236,7 +1307,7 @@ pub(crate) fn test_update_state(encoding: Encoding, copy_rect_enabled: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::Compression;
+    use flate2::{Compression, Status};
     use std::io::{Cursor, Read};
     use std::net::TcpListener;
     use std::net::TcpStream;
@@ -1256,6 +1327,65 @@ mod tests {
         let shutdown = AtomicBool::new(true);
         let error = wait_for_frame(&store, 0, Duration::from_secs(1), &shutdown).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
+
+    /// Every `compress_sync` call must yield a chunk that decompresses to
+    /// exactly its own input and must leave nothing buffered inside the
+    /// compressor. The RFB length prefix is the chunk's size and the client
+    /// decodes one rectangle per chunk, so output deferred to a later call
+    /// leaves the client's decode short of bytes (TigerVNC then reports
+    /// "EndOfStream" and drops the connection).
+    #[test]
+    fn compress_sync_chunks_decompress_to_their_own_input() {
+        let mut compressor = StreamCompressor::new(Compression::default());
+        let mut decompressor = flate2::Decompress::new(true);
+        let mut decoded = Vec::new();
+        let mut seed = 0x2468_ACE1u32;
+        let mut next_byte = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+        for size in [
+            1usize, 2, 63, 4095, 8191, 8192, 8193, 16_383, 16_384, 65_536, 110_461, 180_000,
+        ] {
+            cases.push((
+                format!("random-{size}"),
+                (0..size).map(|_| next_byte()).collect(),
+            ));
+            cases.push((
+                format!("runs-{size}"),
+                (0..size).map(|i| (i / 512 % 256) as u8).collect(),
+            ));
+            cases.push((
+                format!("mixed-{size}"),
+                (0..size)
+                    .map(|i| if i % 3 == 0 { next_byte() } else { 0x55 })
+                    .collect(),
+            ));
+        }
+        for round in 0..200u32 {
+            let size = 1 + (round as usize * 7_919 % 200_000);
+            cases.push((
+                format!("mixed-{size}"),
+                (0..size)
+                    .map(|i| if i % 3 == 0 { next_byte() } else { 0x55 })
+                    .collect(),
+            ));
+        }
+        for (label, input) in cases {
+            let compressed = compressor.compress_sync(&input).unwrap();
+            let before = decoded.len();
+            decoded.reserve(input.len() + 64);
+            decompressor
+                .decompress_vec(&compressed, &mut decoded, flate2::FlushDecompress::Sync)
+                .unwrap();
+            assert_eq!(
+                decoded.len() - before,
+                input.len(),
+                "{label}: chunk did not decompress to its own input"
+            );
+        }
     }
 
     /// Feeds scripted request bytes to the handlers and records their output.
@@ -1485,12 +1615,12 @@ mod tests {
     }
 
     #[test]
-    fn sync_compression_drains_full_output_buffers() {
+    fn compress_sync_chunk_decodes_to_its_input() {
         let input: Vec<u8> = (0..65_536)
             .map(|index| ((index * 73 + index / 13) & 0xff) as u8)
             .collect();
-        let mut compressor = Compress::new(Compression::default(), true);
-        let compressed = compress_sync_with_buffer_size(&mut compressor, &input, 7).unwrap();
+        let mut compressor = StreamCompressor::new(Compression::default());
+        let compressed = compressor.compress_sync(&input).unwrap();
 
         let mut decompressor = flate2::Decompress::new(true);
         let mut decoded = vec![0; input.len()];
@@ -1509,7 +1639,7 @@ mod tests {
         let frame = Frame::new(2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255]).unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut compressor = Compress::new(Compression::default(), true);
+            let mut compressor = StreamCompressor::new(Compression::default());
             let rectangle = DamageRect {
                 x: 0,
                 y: 0,

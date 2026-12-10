@@ -41,14 +41,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use flate2::{Compress, Compression};
+use flate2::Compression;
 
 use crate::cli::RfbEncoding;
 use crate::framebuffer::FrameStore;
 use crate::input::ClientEvent;
 
 use encoding::{
-    ClientUpdateState, Encoding, EncodingPreferences, handle_update_request,
+    ClientUpdateState, Encoding, EncodingPreferences, StreamCompressor, handle_update_request,
     select_encodings_with_allowlist, service_pending_update,
 };
 use pixel::{PixelFormat, server_pixel_format};
@@ -284,8 +284,8 @@ fn handle_client(
         pending_damage: Vec::new(),
         pending_update: None,
         full_refresh_allowed_at: None,
-        zrle_compressor: Compress::new(Compression::new(config.compression_level), true),
-        zlib_compressor: Compress::new(Compression::new(config.compression_level), true),
+        zrle_compressor: StreamCompressor::new(Compression::new(config.compression_level)),
+        zlib_compressor: StreamCompressor::new(Compression::new(config.compression_level)),
         client_pixels: None,
         cursor_enabled: config.cursor_enabled,
         rich_cursor_enabled: false,

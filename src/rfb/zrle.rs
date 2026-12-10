@@ -22,11 +22,9 @@
 use std::io::{self, Read, Write};
 use std::sync::atomic::AtomicBool;
 
-use flate2::Compress;
-
 use crate::framebuffer::DamageRect;
 
-use super::encoding::{FrameView, compress_sync};
+use super::encoding::{FrameView, StreamCompressor};
 use super::pixel::PixelFormat;
 use super::{invalid_data, write_all_interruptible};
 
@@ -40,7 +38,7 @@ pub(super) fn send_zrle_rectangle(
     view: &FrameView<'_>,
     rectangle: DamageRect,
     pixel_format: PixelFormat,
-    compressor: &mut Compress,
+    compressor: &mut StreamCompressor,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
     let right = rectangle
@@ -85,7 +83,7 @@ pub(super) fn send_zrle_rectangle(
         }
     }
 
-    let compressed = compress_sync(compressor, &raw)?;
+    let compressed = compressor.compress_sync(&raw)?;
 
     let compressed_len = u32::try_from(compressed.len())
         .map_err(|_| invalid_data("compressed ZRLE rectangle exceeds RFB limit"))?;
@@ -295,7 +293,7 @@ mod tests {
         let frame = Frame::new(2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255]).unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut compressor = Compress::new(Compression::default(), true);
+            let mut compressor = StreamCompressor::new(Compression::default());
             let rectangle = DamageRect {
                 x: 0,
                 y: 0,
@@ -621,7 +619,7 @@ mod tests {
             width,
             height,
         };
-        let mut compressor = Compress::new(Compression::default(), true);
+        let mut compressor = StreamCompressor::new(Compression::default());
         let mut stream = Cursor::new(Vec::new());
         send_zrle_rectangle(
             &mut stream,
