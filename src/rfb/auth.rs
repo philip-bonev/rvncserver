@@ -171,7 +171,7 @@ fn load_tls_server_config(
             )
         })?;
 
-    crate::timestamped_log!("rfb: TLS certificate: {summary}");
+    crate::log_info!("rfb: TLS certificate: {summary}");
     Ok(Arc::new(tls))
 }
 

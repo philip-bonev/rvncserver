@@ -47,7 +47,7 @@ fn main() -> ExitCode {
     let command = match cli::parse_args(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(error) => {
-            rvncserver::timestamped_log!("rvncserver: {error}\n");
+            rvncserver::log_error!("rvncserver: {error}\n");
             eprint!("{}", cli::help_text());
             return ExitCode::from(2);
         }
@@ -100,7 +100,7 @@ fn main() -> ExitCode {
         },
         Command::Run(config) => match configure_process(&config) {
             Ok(ProcessSetup::DaemonParent(pid)) => {
-                rvncserver::timestamped_log!("rvncserver: daemon started with pid {pid}");
+                rvncserver::log_info!("rvncserver: daemon started with pid {pid}");
                 ExitCode::SUCCESS
             }
             Ok(ProcessSetup::Run {
@@ -129,15 +129,13 @@ fn main() -> ExitCode {
                         if let Some(report) = startup.as_ref() {
                             report.failed(&format!("failed to initialize runtime: {error}"));
                         }
-                        rvncserver::timestamped_log!(
-                            "rvncserver: failed to initialize runtime: {error}"
-                        );
+                        rvncserver::log_error!("rvncserver: failed to initialize runtime: {error}");
                         ExitCode::FAILURE
                     }
                 }
             }
             Err(error) => {
-                rvncserver::timestamped_log!("rvncserver: {error}");
+                rvncserver::log_error!("rvncserver: {error}");
                 ExitCode::FAILURE
             }
         },
@@ -146,11 +144,11 @@ fn main() -> ExitCode {
 
 fn report_error(error: AppError) -> ExitCode {
     if let AppError::Cli(error) = error {
-        rvncserver::timestamped_log!("rvncserver: {error}\n");
+        rvncserver::log_error!("rvncserver: {error}\n");
         eprint!("{}", cli::help_text());
         ExitCode::from(2)
     } else {
-        rvncserver::timestamped_log!("rvncserver: {error}");
+        rvncserver::log_error!("rvncserver: {error}");
         ExitCode::FAILURE
     }
 }
@@ -159,7 +157,7 @@ async fn run_server(config: Config, on_started: &dyn Fn()) -> Result<(), AppErro
     if let Some(path) = config.capture_probe.clone() {
         let mut capture_config = CaptureConfig::default();
         let mut capture = CaptureSession::start(capture_config.clone()).await?;
-        rvncserver::timestamped_log!("capture: waiting for the first frame...");
+        rvncserver::log_info!("capture: waiting for the first frame...");
         let captured = wait_for_first_frame_with_fallback(
             &mut capture,
             &mut capture_config,
@@ -168,7 +166,7 @@ async fn run_server(config: Config, on_started: &dyn Fn()) -> Result<(), AppErro
         )
         .await?;
         captured.frame.write_ppm(&path)?;
-        rvncserver::timestamped_log!(
+        rvncserver::log_info!(
             "capture: wrote {}x{} frame to {}",
             captured.frame.width,
             captured.frame.height,
@@ -187,6 +185,7 @@ async fn run_server(config: Config, on_started: &dyn Fn()) -> Result<(), AppErro
 /// a pipe: the parent only reports a running daemon after the server is fully
 /// started, and any startup failure is printed instead.
 fn configure_process(config: &Config) -> io::Result<ProcessSetup> {
+    rvncserver::logging::set_level(config.log_level);
     if config.daemonize && config.pid_file.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -718,6 +717,7 @@ fn active_config_json(config: &Config) -> io::Result<String> {
         "log_target": log_target,
         "log_file": path_value(config.log_file.as_deref()),
         "log_max_size": config.log_max_size,
+        "log_level": config.log_level.name(),
         "log_max_rotations": config.log_max_rotations,
         "pid_file": path_value(config.pid_file.as_deref()),
         "config_file": path_value(config.config_file.as_deref()),

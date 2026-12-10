@@ -100,6 +100,13 @@ classic VNC authentication can be selected for clients that need it:
 ./target/release/rvncserver --enable-input --enable-clipboard
 ```
 
+Diagnostics are written with a UTC timestamp. The verbosity is `info` by
+default and can be changed with `--log-level` (or `log_level` in JSON):
+`error` and `warn` keep only problems and security warnings, `info` adds
+session and capability lifecycle such as connections and clipboard
+transfers, and `debug` adds per-event detail such as input events and
+protocol selections.
+
 To restrict framebuffer encodings, set an allowlist in the configuration or on
 the command line. `raw` is required as the fallback; when the list is omitted,
 the server uses the client's preferred supported encoding. For example, use Raw

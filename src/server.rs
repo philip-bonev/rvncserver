@@ -105,22 +105,22 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
         .map_err(|error| AppError::Network(format!("failed to bind {address}: {error}")))?;
 
     if config.auth_mode == AuthMode::Vnc && config.tls_cert.is_none() {
-        crate::timestamped_log!(
+        crate::log_warn!(
             "warning: classic VNC authentication uses weak DES and does not encrypt session traffic; do not use on untrusted networks"
         );
     }
     if config.auth_mode == AuthMode::Vnc && config.tls_cert.is_some() {
-        crate::timestamped_log!(
+        crate::log_warn!(
             "security warning: VNC mode permits plaintext fallback (RFB 3.3 uses it; RFB 3.8 clients may select it); use vencrypt to require TLS"
         );
     }
     if config.auth_mode == AuthMode::AppleDh {
-        crate::timestamped_log!(
+        crate::log_warn!(
             "warning: Apple DH authentication is Apple-specific and does not encrypt session traffic"
         );
     }
     if config.enable_input || config.enable_clipboard {
-        crate::timestamped_log!(
+        crate::log_warn!(
             "warning: any authenticated client can use enabled input/clipboard features"
         );
     }
@@ -142,7 +142,7 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
     // lost, so client threads never block on a full event channel.
     let rfb_clipboard_enabled = clipboard_enabled;
 
-    crate::timestamped_log!("capture: waiting for the first frame...");
+    crate::log_info!("capture: waiting for the first frame...");
     let first_capture = wait_for_first_frame_with_fallback(
         &mut capture,
         &mut capture_config,
@@ -173,7 +173,7 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
         }
     }
 
-    crate::timestamped_log!("rfb: listening on {address}");
+    crate::log_info!("rfb: listening on {address}");
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let mut input_events_enabled = config.enable_input;
@@ -246,7 +246,7 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
             && last_stall_warning
                 .is_none_or(|warned| warned.elapsed() >= CAPTURE_STALL_LOG_INTERVAL)
         {
-            crate::timestamped_log!(
+            crate::log_warn!(
                 "capture: no frames for {}s while a client is connected; the compositor may have paused the stream and clients keep seeing the last captured image",
                 last_frame_seen.elapsed().as_secs()
             );
@@ -256,28 +256,28 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
         for event in capture.drain_state_events() {
             match event.state {
                 PwStreamState::Streaming => {
-                    crate::timestamped_log!("capture: stream {} is streaming", event.stream_id);
+                    crate::log_info!("capture: stream {} is streaming", event.stream_id);
                     capture_lost = false;
                 }
                 PwStreamState::Error(message) => {
-                    crate::timestamped_log!(
+                    crate::log_warn!(
                         "capture: stream {} reported an error: {message}",
                         event.stream_id
                     );
                     capture_lost = true;
                 }
                 PwStreamState::Unconnected => {
-                    crate::timestamped_log!("capture: stream {} disconnected", event.stream_id);
+                    crate::log_info!("capture: stream {} disconnected", event.stream_id);
                     capture_lost = true;
                 }
                 state => {
-                    crate::timestamped_log!("capture: stream {} state: {state:?}", event.stream_id);
+                    crate::log_info!("capture: stream {} state: {state:?}", event.stream_id);
                 }
             }
         }
 
         if capture_lost {
-            crate::timestamped_log!("capture: session lost; reinitializing capture");
+            crate::log_warn!("capture: session lost; reinitializing capture");
             if let Some(service) = clipboard_service.as_mut() {
                 service.shutdown().await;
             }
@@ -303,19 +303,19 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
                         break;
                     }
                     Ok(Err(error)) => {
-                        crate::timestamped_log!(
+                        crate::log_warn!(
                             "capture: reinitialization attempt {} failed: {error}",
                             attempt + 1
                         );
                         if matches!(&error, AppError::Portal(PortalError::PermissionDenied)) {
-                            crate::timestamped_log!(
+                            crate::log_error!(
                                 "capture: portal permission was denied; not retrying"
                             );
                             break;
                         }
                     }
                     Err(_) => {
-                        crate::timestamped_log!(
+                        crate::log_warn!(
                             "capture: reinitialization attempt {} timed out after {} seconds",
                             attempt + 1,
                             CAPTURE_RESTART_TIMEOUT.as_secs()
@@ -377,7 +377,7 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
             notify = session.frame_notify();
             capture = session;
             capture_lost = false;
-            crate::timestamped_log!("capture: session reinitialized");
+            crate::log_info!("capture: session reinitialized");
             continue;
         }
 
@@ -397,7 +397,7 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
             event = client_event_rx.recv(), if input_events_enabled => {
                 if let Some(event) = event {
                     if let Err(error) = capture.handle_client_event(event).await {
-                        crate::timestamped_log!("input: portal rejected client event: {error}");
+                        crate::log_warn!("input: portal rejected client event: {error}");
                     }
                 } else {
                     input_events_enabled = false;
@@ -406,10 +406,10 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
             text = remote_clipboard_rx.recv(), if remote_clipboard_enabled => {
                 if let Some(text) = text {
                     if let Some(service) = clipboard_service.as_mut() {
-                        crate::timestamped_log!("clipboard: received remote text ({} bytes)", text.len());
+                        crate::log_info!("clipboard: received remote text ({} bytes)", text.len());
                         let text = latin1_to_utf8(&text);
                         if let Err(error) = service.set_remote_text(text).await {
-                            crate::timestamped_log!("clipboard: could not publish remote text: {error}");
+                            crate::log_warn!("clipboard: could not publish remote text: {error}");
                         }
                     }
                 } else {
@@ -422,7 +422,7 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
                         ClipboardListenerEvent::TransferRequest { serial, mime_type } => {
                             if let Some(service) = clipboard_service.as_mut() {
                                 if let Err(error) = service.provide_transfer(serial, mime_type).await {
-                                    crate::timestamped_log!("clipboard: could not provide remote text: {error}");
+                                    crate::log_warn!("clipboard: could not provide remote text: {error}");
                                 }
                             }
                         }
@@ -437,41 +437,41 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
                             if let Some(service) = clipboard_service.as_mut() {
                                 match service.read_local_text().await {
                                     Ok(Some(ClipboardEvent::LocalText(text))) => {
-                                        crate::timestamped_log!("clipboard: read local text ({} bytes)", text.len());
+                                        crate::log_info!("clipboard: read local text ({} bytes)", text.len());
                                         let text = utf8_to_latin1(&text);
                                         if store.has_clients() && server_clipboard_tx.send(text).is_err() {
-                                            crate::timestamped_log!("clipboard: no client is receiving updates; dropping update");
+                                            crate::log_debug!("clipboard: no client is receiving updates; dropping update");
                                         }
                                     }
                                     Ok(_) => {}
-                                    Err(error) => crate::timestamped_log!("clipboard: could not read local text: {error}"),
+                                    Err(error) => crate::log_warn!("clipboard: could not read local text: {error}"),
                                 }
                             }
                         }
                     }
                 } else {
-                    crate::timestamped_log!("clipboard: event listener ended");
+                    crate::log_warn!("clipboard: event listener ended");
                     clipboard_events = None;
                 }
             }
             result = &mut ctrl_c => {
                 if let Err(error) = result {
-                    crate::timestamped_log!("server: could not listen for Ctrl+C: {error}");
+                    crate::log_warn!("server: could not listen for Ctrl+C: {error}");
                 }
                 break;
             }
             _ = terminate.recv() => {
-                crate::timestamped_log!("server: received SIGTERM");
+                crate::log_info!("server: received SIGTERM");
                 break;
             }
         }
     }
 
-    crate::timestamped_log!("server: shutting down...");
+    crate::log_info!("server: shutting down...");
     shutdown.store(true, Ordering::Release);
 
     if rfb_thread.join().is_err() {
-        crate::timestamped_log!("rfb: listener thread panicked");
+        crate::log_error!("rfb: listener thread panicked");
     }
 
     capture.shutdown();
@@ -504,38 +504,38 @@ async fn initialize_clipboard(
     if let Some(backend) = capture.portal_clipboard_backend() {
         match start_clipboard_backend(backend).await {
             Ok((service, events)) => {
-                crate::timestamped_log!("clipboard: using XDG Desktop Portal backend");
+                crate::log_info!("clipboard: using XDG Desktop Portal backend");
                 return (Some(service), Some(events));
             }
             Err(error) if is_permission_denial(&error) => {
-                crate::timestamped_log!(
+                crate::log_warn!(
                     "clipboard: portal permission was denied; fallback will not bypass the user's choice: {error}"
                 );
                 return (None, None);
             }
             Err(error) => {
-                crate::timestamped_log!(
+                crate::log_warn!(
                     "clipboard: portal backend unavailable ({error}); trying Wayland fallback"
                 );
             }
         }
     } else {
-        crate::timestamped_log!("clipboard: portal clipboard unavailable; trying Wayland fallback");
+        crate::log_warn!("clipboard: portal clipboard unavailable; trying Wayland fallback");
     }
 
     match WaylandClipboard::connect() {
         Ok(backend) => match start_clipboard_backend(backend).await {
             Ok((service, events)) => {
-                crate::timestamped_log!("clipboard: using ext_data_control_v1 backend");
+                crate::log_info!("clipboard: using ext_data_control_v1 backend");
                 (Some(service), Some(events))
             }
             Err(error) => {
-                crate::timestamped_log!("clipboard: Wayland fallback unavailable: {error}");
+                crate::log_warn!("clipboard: Wayland fallback unavailable: {error}");
                 (None, None)
             }
         },
         Err(error) => {
-            crate::timestamped_log!("clipboard: Wayland fallback unavailable: {error}");
+            crate::log_warn!("clipboard: Wayland fallback unavailable: {error}");
             (None, None)
         }
     }

@@ -327,7 +327,7 @@ fn handle_client(
                 && update_state.pending_update.is_none()
                 && last_client_message.elapsed() >= config.client_timeout
             {
-                crate::timestamped_log!(
+                crate::log_warn!(
                     "rfb: disconnecting a client idle for {} seconds",
                     config.client_timeout.as_secs()
                 );
@@ -344,7 +344,7 @@ fn handle_client(
                 update_state.pixel_format = handle_set_pixel_format(&mut message, shutdown)?;
                 update_state.client_pixels = None;
                 update_state.sent_cursor_shape_sequence = 0;
-                crate::timestamped_log!(
+                crate::log_debug!(
                     "rfb: client pixel format: {}bpp depth {} {}-endian, RGB max=({},{},{}), shifts=({},{},{})",
                     update_state.pixel_format.bits_per_pixel,
                     update_state.pixel_format.depth,
@@ -378,7 +378,7 @@ fn handle_client(
                     update_state.client_pixels = None;
                 }
                 update_state.copy_rect_enabled = preferences.copy_rect;
-                crate::timestamped_log!(
+                crate::log_debug!(
                     "rfb: selected framebuffer encoding: {:?}, CopyRect {}, RichCursor {}, PointerPos {}",
                     preferences.preferred,
                     if preferences.copy_rect {
@@ -412,7 +412,7 @@ fn handle_client(
                 // logged individually for input diagnostics.
                 key_events += 1;
                 if key_event_report.elapsed() >= KEY_EVENT_LOG_INTERVAL {
-                    crate::timestamped_log!(
+                    crate::log_debug!(
                         "rfb: received {key_events} keyboard events in the last {} seconds",
                         KEY_EVENT_LOG_INTERVAL.as_secs()
                     );
@@ -424,7 +424,7 @@ fn handle_client(
                 // also exposes clients that send raw scan codes instead of
                 // keysyms.
                 if is_special_keysym(keysym) || is_control_range_keysym(keysym) {
-                    crate::timestamped_log!(
+                    crate::log_debug!(
                         "rfb: received non-printable keysym {keysym:#x} {}",
                         if down { "down" } else { "up" }
                     );
@@ -437,7 +437,7 @@ fn handle_client(
                 if let Some(held_input) = &mut held_input {
                     held_input.key(keysym, down)?;
                 } else if !keyboard_input_warned {
-                    crate::timestamped_log!("rfb: keyboard input is disabled; event ignored");
+                    crate::log_debug!("rfb: keyboard input is disabled; event ignored");
                     keyboard_input_warned = true;
                 }
             }
@@ -451,7 +451,7 @@ fn handle_client(
                 let x = u16::from_be_bytes([event[1], event[2]]);
                 let y = u16::from_be_bytes([event[3], event[4]]);
                 if buttons != received_button_mask {
-                    crate::timestamped_log!(
+                    crate::log_debug!(
                         "rfb: received pointer button mask {received_button_mask:#04x} -> {buttons:#04x}"
                     );
                     received_button_mask = buttons;
@@ -459,7 +459,7 @@ fn handle_client(
                 if let Some(held_input) = &mut held_input {
                     held_input.pointer(x, y, buttons)?;
                 } else if !pointer_input_warned {
-                    crate::timestamped_log!("rfb: pointer input is disabled; event ignored");
+                    crate::log_debug!("rfb: pointer input is disabled; event ignored");
                     pointer_input_warned = true;
                 }
             }
@@ -486,7 +486,7 @@ fn handle_client(
                     })?;
                     let mut text = vec![0u8; length as usize];
                     read_exact_interruptible(&mut message, &mut text, shutdown)?;
-                    crate::timestamped_log!("rfb: received ClientCutText ({} bytes)", text.len());
+                    crate::log_info!("rfb: received ClientCutText ({} bytes)", text.len());
                     send_event(clipboard_tx, text, shutdown)?;
                 } else {
                     discard_exact(&mut message, length as usize, shutdown)?;
@@ -598,7 +598,7 @@ pub(super) fn reject_client(
 ) {
     let result = reject_client_inner(&mut stream, reason, shutdown);
     if let Err(error) = result {
-        crate::timestamped_log!("rfb: could not explain the rejection to {address}: {error}");
+        crate::log_warn!("rfb: could not explain the rejection to {address}: {error}");
     }
 }
 
@@ -735,7 +735,7 @@ impl CutTextLimiter {
     fn drop_message(&mut self) {
         self.dropped += 1;
         if self.dropped == 1 {
-            crate::timestamped_log!(
+            crate::log_warn!(
                 "rfb: remote clipboard rate limit reached; dropping further cut text for {} seconds",
                 CUT_TEXT_WINDOW.as_secs()
             );
@@ -871,7 +871,7 @@ fn send_server_cut_text(
     if text.len() > MAX_CUT_TEXT as usize {
         return Err(invalid_data("server clipboard text exceeds the size limit"));
     }
-    crate::timestamped_log!("rfb: sending ServerCutText ({} bytes)", text.len());
+    crate::log_info!("rfb: sending ServerCutText ({} bytes)", text.len());
     let length = u32::try_from(text.len())
         .map_err(|_| invalid_data("server clipboard text exceeds the RFB limit"))?;
     let mut header = [0u8; 8];

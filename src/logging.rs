@@ -22,7 +22,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
@@ -34,6 +34,53 @@ static ROTATING_FILE: Mutex<Option<RotatingFile>> = Mutex::new(None);
 /// so rotated files stay in order. Never held while log lines are written.
 static ROTATION_WORK: Mutex<()> = Mutex::new(());
 static ROTATION_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static LOG_LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Info as u8);
+
+/// Diagnostic verbosity. Messages above the configured level are dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    /// Failures that end work: panics, rejected clients, broken sessions.
+    Error = 0,
+    /// Recoverable problems and security-relevant downgrades.
+    Warn = 1,
+    /// Session and capability lifecycle: connections, capture, clipboard.
+    Info = 2,
+    /// Per-event detail: input events, protocol selections, encoding state.
+    Debug = 3,
+}
+
+impl LogLevel {
+    /// Parse a level name as accepted by `--log-level`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "error" => Some(Self::Error),
+            "warn" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            _ => None,
+        }
+    }
+
+    /// The stable name used in configuration.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        }
+    }
+}
+
+/// Set the verbosity for the whole process; `info` when never called.
+pub fn set_level(level: LogLevel) {
+    LOG_LEVEL.store(level as u8, Ordering::Release);
+}
+
+/// Whether messages at `level` pass the configured verbosity.
+pub fn enabled(level: LogLevel) -> bool {
+    (level as u8) <= LOG_LEVEL.load(Ordering::Acquire)
+}
 
 struct RotatingFile {
     path: PathBuf,
@@ -336,6 +383,20 @@ mod tests {
     use flate2::read::GzDecoder;
     use std::io::Read;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn log_level_names_round_trip() {
+        for level in [
+            LogLevel::Error,
+            LogLevel::Warn,
+            LogLevel::Info,
+            LogLevel::Debug,
+        ] {
+            assert_eq!(LogLevel::parse(level.name()), Some(level));
+        }
+        assert_eq!(LogLevel::parse("chatty"), None);
+        assert_eq!(LogLevel::parse(""), None);
+    }
 
     #[test]
     fn timestamp_has_utc_date_and_millisecond_fields() {

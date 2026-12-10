@@ -267,7 +267,7 @@ fn spawn_reject(
     busy: &Arc<AtomicUsize>,
 ) {
     let Some(slot) = RejectSlot::try_acquire(busy) else {
-        crate::timestamped_log!(
+        crate::log_warn!(
             "rfb: closing rejected connection from {address} without a notice: {reason}"
         );
         return;
@@ -280,7 +280,7 @@ fn spawn_reject(
             crate::rfb::reject_client(stream, address, reason, &shutdown);
         });
     if let Err(error) = spawned {
-        crate::timestamped_log!("rfb: could not explain the rejection to {address}: {error}");
+        crate::log_warn!("rfb: could not explain the rejection to {address}: {error}");
     }
 }
 
@@ -307,14 +307,14 @@ fn run_listener(
                     break;
                 }
                 if let Err(error) = configure_stream(&stream) {
-                    crate::timestamped_log!("rfb: could not configure client socket: {error}");
+                    crate::log_warn!("rfb: could not configure client socket: {error}");
                     continue;
                 }
 
                 if let Err(reason) =
                     counts.reserve_handshake(&peers, address.ip(), config.max_clients)
                 {
-                    crate::timestamped_log!("rfb: rejecting client from {address}: {reason}");
+                    crate::log_warn!("rfb: rejecting client from {address}: {reason}");
                     spawn_reject(stream, address, reason, &shutdown, &reject_busy);
                     continue;
                 }
@@ -326,9 +326,7 @@ fn run_listener(
                         Err(error) => {
                             // Fail closed: without the watchdog a stalled
                             // handshake would hold its slot until shutdown.
-                            crate::timestamped_log!(
-                                "rfb: could not start handshake timeout: {error}"
-                            );
+                            crate::log_warn!("rfb: could not start handshake timeout: {error}");
                             spawn_reject(
                                 stream,
                                 address,
@@ -351,12 +349,12 @@ fn run_listener(
                     thread::Builder::new()
                         .name("rfb-client".to_string())
                         .spawn(move || {
-                            crate::timestamped_log!("rfb: client connected from {address}");
+                            crate::log_info!("rfb: client connected from {address}");
                             store.client_connected();
                             if let Some(age) = store.latest_age()
                                 && age >= STALE_FRAMEBUFFER_WARNING
                             {
-                                crate::timestamped_log!(
+                                crate::log_warn!(
                                     "rfb: newest framebuffer is {}s old; the client starts with stale content until capture delivers a new frame",
                                     age.as_secs()
                                 );
@@ -383,17 +381,17 @@ fn run_listener(
                             }
 
                             match result {
-                                Ok(()) => crate::timestamped_log!("rfb: client disconnected"),
+                                Ok(()) => crate::log_info!("rfb: client disconnected"),
                                 Err(error) if is_normal_disconnect(&error) => {
-                                    crate::timestamped_log!("rfb: client disconnected: {error}");
+                                    crate::log_info!("rfb: client disconnected: {error}");
                                 }
-                                Err(error) => crate::timestamped_log!("rfb: client error: {error}"),
+                                Err(error) => crate::log_warn!("rfb: client error: {error}"),
                             }
                         });
                 match worker {
                     Ok(handle) => workers.push(handle),
                     Err(error) => {
-                        crate::timestamped_log!("rfb: could not start client thread: {error}");
+                        crate::log_error!("rfb: could not start client thread: {error}");
                     }
                 }
             }
@@ -401,7 +399,7 @@ fn run_listener(
                 thread::sleep(Duration::from_millis(100));
             }
             Err(error) => {
-                crate::timestamped_log!("rfb: accept failed: {error}");
+                crate::log_error!("rfb: accept failed: {error}");
                 break;
             }
         }
@@ -409,7 +407,7 @@ fn run_listener(
 
     for worker in workers {
         if worker.join().is_err() {
-            crate::timestamped_log!("rfb: client thread panicked");
+            crate::log_error!("rfb: client thread panicked");
         }
     }
 }
@@ -428,9 +426,7 @@ fn spawn_handshake_watchdog(
         .spawn(move || {
             if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(timeout) {
                 let _ = handshake_stream.shutdown(std::net::Shutdown::Both);
-                crate::timestamped_log!(
-                    "rfb: closing client from {address} after handshake timeout"
-                );
+                crate::log_warn!("rfb: closing client from {address} after handshake timeout");
             }
         })?;
     Ok((done_tx, handle))
@@ -443,7 +439,7 @@ fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
         if workers[index].is_finished() {
             let worker = workers.swap_remove(index);
             if worker.join().is_err() {
-                crate::timestamped_log!("rfb: client thread panicked");
+                crate::log_error!("rfb: client thread panicked");
             }
         } else {
             index += 1;
@@ -457,7 +453,7 @@ pub(super) fn configure_stream(stream: &TcpStream) -> io::Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     stream.set_nodelay(true)?;
     if let Err(error) = configure_tcp_keepalive(stream) {
-        crate::timestamped_log!("rfb: could not enable TCP keepalive: {error}");
+        crate::log_warn!("rfb: could not enable TCP keepalive: {error}");
     }
     Ok(())
 }

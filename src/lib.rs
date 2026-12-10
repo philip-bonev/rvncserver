@@ -43,3 +43,43 @@ macro_rules! timestamped_log {
         $crate::logging::log(format_args!("[{}] {}", $crate::logging::timestamp(), format_args!($($argument)*)));
     }};
 }
+
+/// Log a failure that ends work: panics, rejected clients, broken sessions.
+#[macro_export]
+macro_rules! log_error {
+    ($($argument:tt)*) => {{
+        if $crate::logging::enabled($crate::logging::LogLevel::Error) {
+            $crate::timestamped_log!($($argument)*);
+        }
+    }};
+}
+
+/// Log a recoverable problem or security-relevant downgrade.
+#[macro_export]
+macro_rules! log_warn {
+    ($($argument:tt)*) => {{
+        if $crate::logging::enabled($crate::logging::LogLevel::Warn) {
+            $crate::timestamped_log!($($argument)*);
+        }
+    }};
+}
+
+/// Log session and capability lifecycle: connections, capture, clipboard.
+#[macro_export]
+macro_rules! log_info {
+    ($($argument:tt)*) => {{
+        if $crate::logging::enabled($crate::logging::LogLevel::Info) {
+            $crate::timestamped_log!($($argument)*);
+        }
+    }};
+}
+
+/// Log per-event detail: input events, protocol selections, encoding state.
+#[macro_export]
+macro_rules! log_debug {
+    ($($argument:tt)*) => {{
+        if $crate::logging::enabled($crate::logging::LogLevel::Debug) {
+            $crate::timestamped_log!($($argument)*);
+        }
+    }};
+}

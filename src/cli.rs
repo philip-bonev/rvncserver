@@ -26,6 +26,8 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use crate::logging::LogLevel;
+
 /// Default listening address. The server is not exposed on the network unless
 /// the user explicitly changes this.
 pub const DEFAULT_LISTEN: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -140,6 +142,8 @@ pub struct Config {
     pub log_file: Option<PathBuf>,
     /// Destination for application diagnostics.
     pub log_target: LogTarget,
+    /// Diagnostic verbosity; messages above it are dropped.
+    pub log_level: LogLevel,
     /// Rotate file logs when they reach this size, in bytes. `None` disables rotation.
     pub log_max_size: u64,
     /// Number of compressed rotated log files to retain (default: 10).
@@ -248,6 +252,7 @@ struct FileConfig {
     password_file: Option<PathBuf>,
     auth_mode: Option<String>,
     log_target: Option<String>,
+    log_level: Option<String>,
     daemonize: Option<bool>,
     log_file: Option<PathBuf>,
     log_max_size: Option<ConfigLogSize>,
@@ -283,6 +288,7 @@ where
     let mut daemonize = false;
     let mut log_file = None;
     let mut cli_log_target = None;
+    let mut cli_log_level = None;
     let mut cli_log_max_size = None;
     let mut cli_log_max_rotations = None;
     let mut pid_file = None;
@@ -511,6 +517,16 @@ where
                     inline_value,
                     &mut args,
                     "--log-target",
+                )?)?);
+            }
+            "--log-level" => {
+                if cli_log_level.is_some() {
+                    return Err(CliError::DuplicateOption("--log-level"));
+                }
+                cli_log_level = Some(parse_log_level(&take_value(
+                    inline_value,
+                    &mut args,
+                    "--log-level",
                 )?)?);
             }
             "--log-max-size" => {
@@ -752,6 +768,13 @@ where
     if cli_log_target.is_some() && log_target != LogTarget::File && !log_file_set {
         log_file = None;
     }
+    let log_level = match cli_log_level {
+        Some(level) => level,
+        None => match file_config.log_level.as_deref() {
+            Some(level) => parse_log_level(level)?,
+            None => LogLevel::Info,
+        },
+    };
     if let Some(base) = selected_config.as_ref().and_then(|path| path.parent()) {
         if !capture_probe_set {
             resolve_relative(&mut capture_probe, base);
@@ -875,6 +898,7 @@ where
         daemonize,
         log_file,
         log_target,
+        log_level,
         log_max_size,
         log_max_rotations,
         pid_file: pid_file.or_else(default_pid_file_path),
@@ -945,6 +969,12 @@ fn parse_log_target(value: &str) -> Result<LogTarget, CliError> {
             "invalid log target; expected stderr, file, or journald",
         )),
     }
+}
+
+fn parse_log_level(value: &str) -> Result<LogLevel, CliError> {
+    LogLevel::parse(value).ok_or_else(|| {
+        CliError::IncompatibleOptions("invalid log level; expected error, warn, info, or debug")
+    })
 }
 
 fn parse_log_size(value: &str) -> Result<u64, CliError> {
@@ -1047,6 +1077,7 @@ Options:
   --status                 Show daemon status and its active configuration
   --log-file <PATH>        Append stdout and stderr to this file
   --log-target <TARGET>    Log destination: stderr (default), file, or journald
+  --log-level <LEVEL>      Log verbosity: info (default), warn, error, or debug
   --log-max-size <SIZE>    Rotate file logs at this size (default: 50MB)
                            Supports B, KB, MB, GB; bare numbers are bytes
   --log-max-rotations <N>  Number of compressed rotated logs to keep (default: 10)
@@ -1242,6 +1273,31 @@ mod tests {
             Ok(Command::Status(PathBuf::from("/tmp/rvncserver.pid")))
         );
         assert!(parse(&["--stop", "--status"]).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_log_levels() {
+        assert_eq!(config(&["--log-level", "debug"]).log_level, LogLevel::Debug);
+        assert_eq!(config(&["--log-level", "warn"]).log_level, LogLevel::Warn);
+        assert_eq!(config(&["--log-level", "error"]).log_level, LogLevel::Error);
+        assert_eq!(config(&[]).log_level, LogLevel::Info);
+        assert!(parse(&["--log-level", "chatty"]).is_err());
+        assert!(parse(&["--log-level", "debug", "--log-level", "info"]).is_err());
+    }
+
+    #[test]
+    fn log_level_comes_from_the_config_file_and_cli_overrides_it() {
+        let path = std::env::temp_dir().join(format!(
+            "rvncserver-log-level-config-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::write(&path, r#"{"log_level":"debug"}"#).unwrap();
+        let selected = config(&["--config", path.to_str().unwrap()]);
+        assert_eq!(selected.log_level, LogLevel::Debug);
+        let overridden = config(&["--config", path.to_str().unwrap(), "--log-level", "warn"]);
+        assert_eq!(overridden.log_level, LogLevel::Warn);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

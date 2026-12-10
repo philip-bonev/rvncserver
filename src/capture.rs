@@ -184,7 +184,7 @@ impl CaptureSession {
             match ClipboardManager::new().await {
                 Ok(clipboard) => Some(Arc::new(clipboard)),
                 Err(error) => {
-                    crate::timestamped_log!(
+                    crate::log_warn!(
                         "clipboard: portal clipboard is unavailable; continuing without clipboard sharing: {error}"
                     );
                     None
@@ -196,9 +196,9 @@ impl CaptureSession {
         let token_path = restore_token_path();
         let stored_token = token_path.as_deref().and_then(load_restore_token);
         if stored_token.is_some() {
-            crate::timestamped_log!("capture: using stored portal restore token");
+            crate::log_info!("capture: using stored portal restore token");
         } else if token_path.is_none() {
-            crate::timestamped_log!(
+            crate::log_warn!(
                 "capture: cannot persist portal restore token; set XDG_STATE_HOME or HOME"
             );
         }
@@ -222,7 +222,7 @@ impl CaptureSession {
                     if persist_mode == PersistMode::Application
                         && persistence_is_unsupported(&error) =>
                 {
-                    crate::timestamped_log!(
+                    crate::log_info!(
                         "capture: portal does not support persisted permissions; retrying without persistence"
                     );
                     if let Some(path) = token_path.as_deref() {
@@ -235,7 +235,7 @@ impl CaptureSession {
                     if restore_token.is_some()
                         && !matches!(&error, PortalError::PermissionDenied) =>
                 {
-                    crate::timestamped_log!(
+                    crate::log_warn!(
                         "capture: portal rejected the stored restore token; retrying without it: {error}"
                     );
                     token_rejected = true;
@@ -247,21 +247,21 @@ impl CaptureSession {
 
         if let Some(token) = new_restore_token.as_deref() {
             if persist_mode == PersistMode::DoNot {
-                crate::timestamped_log!(
+                crate::log_info!(
                     "capture: portal returned a restore token without persistence; not saving it"
                 );
             } else if let Some(path) = token_path.as_deref() {
                 match save_restore_token(path, token) {
                     Ok(()) if !token_rejected && stored_token.as_deref() == Some(token) => {
-                        crate::timestamped_log!("capture: portal reused the stored restore token");
+                        crate::log_info!("capture: portal reused the stored restore token");
                     }
-                    Ok(()) => crate::timestamped_log!("capture: saved portal restore token"),
-                    Err(error) => crate::timestamped_log!(
-                        "capture: could not save portal restore token: {error}"
-                    ),
+                    Ok(()) => crate::log_info!("capture: saved portal restore token"),
+                    Err(error) => {
+                        crate::log_warn!("capture: could not save portal restore token: {error}")
+                    }
                 }
             } else {
-                crate::timestamped_log!(
+                crate::log_info!(
                     "capture: portal returned a restore token but no state directory is available"
                 );
             }
@@ -307,7 +307,7 @@ impl CaptureSession {
         }
 
         let (width, height) = layout.size();
-        crate::timestamped_log!(
+        crate::log_info!(
             "capture: composing {} monitor stream(s) into {width}x{height}",
             monitors.len()
         );
@@ -401,7 +401,7 @@ impl CaptureSession {
             .frame_error_log
             .is_none_or(|last| last.elapsed() >= Duration::from_secs(5))
         {
-            crate::timestamped_log!("capture: skipping unusable frame: {message}");
+            crate::log_warn!("capture: skipping unusable frame: {message}");
             self.frame_error_log = Some(std::time::Instant::now());
         }
     }
@@ -443,7 +443,7 @@ impl CaptureSession {
                         .await
                     {
                         Ok(()) => injected = true,
-                        Err(error) => crate::timestamped_log!(
+                        Err(error) => crate::log_debug!(
                             "input: portal rejected special keycode {keycode}: {error}"
                         ),
                     }
@@ -500,7 +500,7 @@ impl CaptureSession {
                                 pressed,
                             )
                             .await?;
-                        crate::timestamped_log!(
+                        crate::log_debug!(
                             "input: portal pointer button {evdev_button:#x} {}",
                             if pressed { "pressed" } else { "released" }
                         );
@@ -547,7 +547,7 @@ impl CaptureSession {
         loop {
             if let Some(update) = self.try_recv_frame() {
                 let (width, height) = self.layout.size();
-                crate::timestamped_log!(
+                crate::log_info!(
                     "capture: first usable update at {}x{} from {} monitor stream(s)",
                     width,
                     height,
@@ -562,16 +562,13 @@ impl CaptureSession {
             for event in self.pipewire.drain_state_events() {
                 match &event.state {
                     PwStreamState::Error(message) => {
-                        crate::timestamped_log!(
+                        crate::log_warn!(
                             "capture: stream {} reported an error: {message}",
                             event.stream_id
                         );
                     }
                     state => {
-                        crate::timestamped_log!(
-                            "capture: stream {} state: {state:?}",
-                            event.stream_id
-                        );
+                        crate::log_info!("capture: stream {} state: {state:?}", event.stream_id);
                     }
                 }
             }
@@ -626,7 +623,7 @@ impl CaptureSession {
         destroy_streams(&self.pipewire, self.layout.monitors().len());
 
         if let Err(error) = self.pipewire.shutdown() {
-            crate::timestamped_log!("capture: PipeWire shutdown failed: {error}");
+            crate::log_warn!("capture: PipeWire shutdown failed: {error}");
         }
     }
 }
@@ -650,7 +647,7 @@ pub async fn wait_for_first_frame_with_fallback(
         Ok(first) => Ok(first),
         Err(error) if config.use_dmabuf => Err(error),
         Err(error) => {
-            crate::timestamped_log!(
+            crate::log_warn!(
                 "capture: no frames with shared-memory buffers ({error}); recreating capture streams with DMA-BUF"
             );
             config.use_dmabuf = true;
@@ -711,16 +708,14 @@ fn destroy_streams(pipewire: &PipeWireThreadManager, stream_count: usize) {
             Ok(()) => match response_rx.recv_timeout(Duration::from_secs(2)) {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    crate::timestamped_log!("capture: stream destruction failed: {error}");
+                    crate::log_warn!("capture: stream destruction failed: {error}");
                 }
                 Err(error) => {
-                    crate::timestamped_log!(
-                        "capture: stream destruction did not complete: {error}"
-                    );
+                    crate::log_warn!("capture: stream destruction did not complete: {error}");
                 }
             },
             Err(error) => {
-                crate::timestamped_log!("capture: could not request stream destruction: {error}");
+                crate::log_warn!("capture: could not request stream destruction: {error}");
             }
         }
     }
@@ -769,7 +764,7 @@ fn load_restore_token(path: &Path) -> Option<String> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
-            crate::timestamped_log!("capture: could not read portal restore token: {error}");
+            crate::log_warn!("capture: could not read portal restore token: {error}");
             None
         }
     }
@@ -817,7 +812,7 @@ fn remove_restore_token(path: &Path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            crate::timestamped_log!("capture: could not remove stale portal restore token: {error}")
+            crate::log_warn!("capture: could not remove stale portal restore token: {error}")
         }
     }
 }

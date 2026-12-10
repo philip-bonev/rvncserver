@@ -636,7 +636,7 @@ impl FrameStore {
             }
             if !inner.damage_compared {
                 inner.damage_compared = true;
-                crate::timestamped_log!(
+                crate::log_info!(
                     "capture: producer supplied no usable damage metadata; computing damage by comparing frames"
                 );
             }

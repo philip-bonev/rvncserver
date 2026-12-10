@@ -142,7 +142,7 @@ pub(super) fn negotiate_vnc_tls_with_fallback(
 ) -> io::Result<ClientStream> {
     match version {
         RfbVersion::V3_3 => {
-            crate::timestamped_log!(
+            crate::log_warn!(
                 "security warning: client negotiated RFB 3.3; falling back to unencrypted VNC authentication"
             );
             negotiate_vnc_auth(&mut tcp_stream, version, password, true, shutdown)?;
@@ -158,7 +158,7 @@ pub(super) fn negotiate_vnc_tls_with_fallback(
             )?;
             match read_u8(&mut tcp_stream, shutdown)? {
                 SECURITY_TYPE_VNC_AUTH => {
-                    crate::timestamped_log!(
+                    crate::log_warn!(
                         "security warning: client selected unencrypted VNC authentication instead of VeNCrypt X509Vnc"
                     );
                     negotiate_vnc_auth(&mut tcp_stream, version, password, false, shutdown)?;
@@ -176,7 +176,7 @@ pub(super) fn negotiate_vnc_tls_with_fallback(
                     )?;
                     match chosen {
                         VENCRYPT_SUBTYPE_VNC_AUTH => {
-                            crate::timestamped_log!(
+                            crate::log_warn!(
                                 "security warning: client selected unencrypted VNC authentication inside VeNCrypt instead of X509Vnc"
                             );
                             negotiate_vnc_auth(

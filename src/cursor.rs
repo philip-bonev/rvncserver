@@ -135,7 +135,7 @@ impl CursorUpdate {
             match CursorShape::from_pipewire(bitmap, metadata.hotspot) {
                 Ok(shape) => Some(shape),
                 Err(error) => {
-                    crate::timestamped_log!("capture: ignoring unsupported cursor shape: {error}");
+                    crate::log_debug!("capture: ignoring unsupported cursor shape: {error}");
                     None
                 }
             }

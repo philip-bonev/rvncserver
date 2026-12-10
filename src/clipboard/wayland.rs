@@ -324,7 +324,7 @@ fn worker_loop(
         }
         if let Err(error) = connection.recv_events(IoMode::NonBlocking) {
             if error.kind() != ErrorKind::WouldBlock {
-                crate::timestamped_log!("clipboard: Wayland event loop stopped: {error}");
+                crate::log_warn!("clipboard: Wayland event loop stopped: {error}");
                 return;
             }
         }
@@ -338,7 +338,7 @@ fn worker_loop(
                 continue;
             }
             Err(error) => {
-                crate::timestamped_log!("clipboard: Wayland request flush failed: {error}");
+                crate::log_warn!("clipboard: Wayland request flush failed: {error}");
                 return;
             }
         }
@@ -404,10 +404,10 @@ fn drain_wake_ups(wake_rx: &UnixStream, buffer: &mut [u8; 64]) {
 
 fn publish_text(connection: &mut Connection<State>, state: &mut State, text: Vec<u8>) {
     if !state.device_alive {
-        crate::timestamped_log!("clipboard: Wayland data device is gone; dropping published text");
+        crate::log_warn!("clipboard: Wayland data device is gone; dropping published text");
         return;
     }
-    crate::timestamped_log!(
+    crate::log_info!(
         "clipboard: publishing {} bytes through ext_data_control_v1",
         text.len()
     );
@@ -426,9 +426,7 @@ fn publish_text(connection: &mut Connection<State>, state: &mut State, text: Vec
             ext_data_control_source_v1::Event::Send(args) => {
                 let fd = args.fd;
                 if !acquire_send_slot() {
-                    crate::timestamped_log!(
-                        "clipboard: too many concurrent transfers; dropping one"
-                    );
+                    crate::log_warn!("clipboard: too many concurrent transfers; dropping one");
                     return;
                 }
                 let text = published_text.clone();
@@ -503,12 +501,12 @@ fn data_device_callback(ctx: EventCtx<'_, State, ExtDataControlDeviceV1>) {
                 return;
             };
             let mime = mime_type.to_string_lossy().into_owned();
-            crate::timestamped_log!("clipboard: receiving local Wayland selection as {mime}");
+            crate::log_info!("clipboard: receiving local Wayland selection as {mime}");
             let proxy = offer.proxy;
             let event_tx = ctx.state.events.clone();
             let text = Arc::clone(&ctx.state.text);
             let Ok((reader, writer)) = UnixStream::pair() else {
-                crate::timestamped_log!(
+                crate::log_warn!(
                     "clipboard: could not create a transfer socket; selection dropped"
                 );
                 let mut selection = text.lock();
@@ -576,7 +574,7 @@ fn data_device_callback(ctx: EventCtx<'_, State, ExtDataControlDeviceV1>) {
             }
         }
         ext_data_control_device_v1::Event::Finished => {
-            crate::timestamped_log!(
+            crate::log_info!(
                 "clipboard: Wayland data control device is no longer valid; clipboard sharing stopped"
             );
             if let Some(old_id) = ctx.state.selected_offer.take()
@@ -630,7 +628,7 @@ fn write_fd(fd: OwnedFd, text: Vec<u8>) {
     // Wayland protocol event and it is consumed exactly once here.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
     if let Err(error) = file.write_all(&text) {
-        crate::timestamped_log!("clipboard: could not send selection data: {error}");
+        crate::log_warn!("clipboard: could not send selection data: {error}");
     }
 }
 
