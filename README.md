@@ -116,14 +116,15 @@ only to troubleshoot a client's compressed-image rendering:
 ./target/release/rvncserver --encodings raw
 ```
 
-Supported names are `raw`, `hextile`, `zlib`, `zrle`, and `copyrect`.
+Supported names are `raw`, `hextile`, `tight`, `zlib`, `zrle`, and `copyrect`.
 
-Zlib and ZRLE compress with a configurable deflate level:
+Zlib, ZRLE, and Tight compress with a configurable deflate level:
 `--compression-level <0-9>` or `"compression_level"` in JSON (default 6,
 matching the underlying deflate library). Levels 1 to 3 are recommended for
 fast local networks: they encode several times faster at a slightly larger
 stream size. Level 0 stores the data uncompressed. Raw and Hextile are not
-affected by this setting.
+affected by this setting. Tight honors the client's compression-level and
+JPEG-quality pseudo-encodings when it advertises them.
 
 By default, settings are loaded from `$XDG_CONFIG_HOME/rvncserver/config.json`
 or `~/.config/rvncserver/config.json`. Pass `--config <PATH>` to select another
@@ -294,11 +295,15 @@ This captures one normalized frame and writes it as a binary PPM file.
   connections are rejected with an RFB failure reason
 - 8-, 16-, and 32-bit true-color client pixel formats, including RGB332,
   RGB565, and 24-bit color in 32-bit pixels with either byte order
-- Zlib, ZRLE, Hextile, and Raw when offered by the client, selected according
-  to its encoding preference order. CopyRect is used opportunistically when
-  the server can verify a matching source in the client's known framebuffer.
-  ZRLE picks the smallest tile subencoding (solid, packed palette, palette
-  RLE, plain RLE, or raw) per 64x64 tile
+- Tight, Zlib, ZRLE, Hextile, and Raw when offered by the client, selected
+  according to its encoding preference order. CopyRect is used
+  opportunistically when the server can verify a matching source in the
+  client's known framebuffer. ZRLE picks the smallest tile subencoding
+  (solid, packed palette, palette RLE, plain RLE, or raw) per 64x64 tile.
+  Tight sends each rectangle with the cheapest method that fits its content:
+  a solid fill, a palette filter (2 or up to 256 colors), JPEG for
+  photographic content when the client advertised a quality level, or
+  compressed pixels through one of its four zlib streams
 - DesktopSize pseudo-encoding: resolution changes are announced live and the
   desktop resizes without disconnecting clients that support it
 - All monitor streams selected in the portal are composed into one desktop at
@@ -335,6 +340,16 @@ This captures one normalized frame and writes it as a binary PPM file.
   a chunk carries redundant trailing sync blocks (its `ZlibInStream`
   delivered 376832 of 404950 bytes for one captured rectangle), so the
   chunking is kept to the conventional single flush per rectangle.
+- TigerVNC's Java viewer (1.16.x, `ZlibInStream` over jzlib) can still drop
+  the connection with "EndOfStream" on a chunk whose decoded data exceeds
+  16384 bytes and does not compress: its reader needs another input read
+  while the inflater still holds decoded data, and treats the exhausted
+  chunk as end of stream. This is a viewer bug that affects ZRLE, Zlib, and
+  the Tight zlib streams alike (two ZRLE chunks of a captured live session
+  reproduce it), and it is data-dependent: content that compresses decodes
+  fine at any size. The C++ TigerVNC viewer and macOS Screen Sharing are
+  unaffected. Tight JPEG rectangles never use zlib and are immune; so are
+  fills and small palette rectangles. Upstream report pending.
 - The VeNCrypt sub-types `TLSNone`, `TLSVnc`, and `TLSPlain` use anonymous TLS
   cipher suites (`TLS_ECDH_anon`/`TLS_DH_anon`), which the server's TLS library
   does not implement, so they are never offered. A client whose enabled
@@ -399,9 +414,13 @@ This captures one normalized frame and writes it as a binary PPM file.
 - Input and clipboard forwarding are disabled by default and require explicit
   CLI opt-in and portal permission. Clipboard support is text-only; RFB's
   Latin-1 text is converted to/from UTF-8 for the desktop portal.
-- Tight and other encodings are not implemented. ZRLE picks the smallest tile
-  subencoding per 64×64 tile: solid, packed palette, palette RLE, plain RLE,
-  or raw. CopyRect source discovery is deliberately bounded to
+- Tight rectangles are at most 2048 pixels wide and wider damage rectangles
+  are split into strips. The palette and copy filters are used; the gradient
+  filter is never emitted, so clients never need to apply it. JPEG is used
+  only when the client advertised a quality level (pseudo-encodings -23 to
+  -32) and only for 16- and 32-bit pixel formats. ZRLE picks the smallest
+  tile subencoding per 64×64 tile: solid, packed palette, palette RLE, plain
+  RLE, or raw. CopyRect source discovery is deliberately bounded to
   nearby regions and only runs after the client has received a full framebuffer.
   Hextile sends complex or noisy 16×16 tiles as Raw within the Hextile rectangle.
 - Capture negotiates shared-memory buffers first and falls back to DMA-BUF
@@ -481,6 +500,9 @@ This captures one normalized frame and writes it as a binary PPM file.
   `X509Vnc` sub-type, and — with X.509 and anonymous TLS disabled in the
   viewer's options — VeNCrypt with the plain `VncAuth` sub-type. Keyboard and
   pointer input and bidirectional text clipboard work in both configurations.
+  Tight rectangles (fill, palette, JPEG, and compressed-pixel methods) were
+  replayed through the viewer's own `TightDecoder` classes and decode to
+  pixels identical to the source frame for every lossless method.
 - Steam with several games was played through the session, exercising
   full-motion content and keyboard input under load. Capture and a full
   1920x1080 Raw framebuffer update were also verified with a local RFB
@@ -508,5 +530,5 @@ This captures one normalized frame and writes it as a binary PPM file.
   - `pixel.rs`: client pixel formats
   - `encoding.rs`: framebuffer update scheduling and encodings
   - `damage.rs`: damage-region accumulation and rectangle math
-  - `hextile.rs` and `zrle.rs`: tile encodings
+  - `hextile.rs`, `tight.rs`, and `zrle.rs`: tile and compression encodings
 - `src/error.rs`: application error type

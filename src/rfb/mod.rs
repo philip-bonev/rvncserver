@@ -31,6 +31,7 @@ mod hextile;
 mod listener;
 mod pixel;
 mod security;
+mod tight;
 mod zrle;
 
 use std::collections::HashSet;
@@ -56,6 +57,7 @@ use security::{
     AuthLimiter, SECURITY_TYPE_NONE, negotiate_apple_dh, negotiate_vencrypt, negotiate_vnc_auth,
     negotiate_vnc_tls_with_fallback,
 };
+use tight::TightState;
 
 pub use auth::{
     AuthenticationConfig, load_apple_dh_authentication, load_authentication,
@@ -286,6 +288,7 @@ fn handle_client(
         full_refresh_allowed_at: None,
         zrle_compressor: StreamCompressor::new(Compression::new(config.compression_level)),
         zlib_compressor: StreamCompressor::new(Compression::new(config.compression_level)),
+        tight: TightState::new(config.compression_level),
         client_pixels: None,
         cursor_enabled: config.cursor_enabled,
         rich_cursor_enabled: false,
@@ -378,8 +381,14 @@ fn handle_client(
                     update_state.client_pixels = None;
                 }
                 update_state.copy_rect_enabled = preferences.copy_rect;
+                update_state
+                    .tight
+                    .set_jpeg_quality(preferences.jpeg_quality);
+                update_state
+                    .tight
+                    .set_compression_level(preferences.compression_level, config.compression_level);
                 crate::log_debug!(
-                    "rfb: selected framebuffer encoding: {:?}, CopyRect {}, RichCursor {}, PointerPos {}",
+                    "rfb: selected framebuffer encoding: {:?}, CopyRect {}, RichCursor {}, PointerPos {}, JpegQuality {:?}, CompressionLevel {:?}",
                     preferences.preferred,
                     if preferences.copy_rect {
                         "enabled"
@@ -396,6 +405,8 @@ fn handle_client(
                     } else {
                         "not offered"
                     },
+                    preferences.jpeg_quality,
+                    preferences.compression_level,
                 );
             }
             3 => {
@@ -1414,6 +1425,460 @@ mod tests {
             }
         }
         Some(pos)
+    }
+
+    /// Drive a full session with Tight negotiated and check that every
+    /// rectangle is well formed for the method its content selects: the
+    /// session covers fill, palette, JPEG and compressed-copy rectangles.
+    /// Every compressed chunk must decode to exactly its own filtered data
+    /// through its own zlib stream — the discipline TigerVNC's reader
+    /// depends on — and every chunk ends at one sync-flush boundary.
+    ///
+    /// With `RVNC_TIGHT_DUMP` set to a directory, the rectangles are also
+    /// written out (`manifest.txt`, `wire.bin`, `expected.bin`) for the
+    /// TigerVNC decoder oracle, which replays them through the viewer's own
+    /// `TightDecoder`.
+    #[test]
+    fn sends_well_formed_tight_updates_for_every_method() {
+        let width = 512u32;
+        let height = 384u32;
+
+        // Unique-ish colours per pixel so no palette fits the noise areas.
+        fn noise(seed: &mut u32) -> [u8; 4] {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            [
+                (*seed >> 24) as u8,
+                (*seed >> 16) as u8,
+                (*seed >> 8) as u8,
+                0xFF,
+            ]
+        }
+        fn patch(
+            pixels: &mut [u8],
+            frame_width: u32,
+            x0: u32,
+            y0: u32,
+            w: u32,
+            h: u32,
+            mut f: impl FnMut(u32, u32) -> [u8; 4],
+        ) {
+            for y in y0..y0 + h {
+                for x in x0..x0 + w {
+                    let i = ((y * frame_width + x) * 4) as usize;
+                    pixels[i..i + 4].copy_from_slice(&f(x, y));
+                }
+            }
+        }
+
+        let area = (width * height * 4) as usize;
+        let mut seed = 0x1234_5678u32;
+        let mut pixels = vec![0u8; area];
+        for y in 0..height {
+            for x in 0..width {
+                let i = ((y * width + x) * 4) as usize;
+                pixels[i..i + 4].copy_from_slice(&noise(&mut seed));
+            }
+        }
+        // Round 1: new noise in the top-left quadrant (JPEG).
+        let mut round1 = pixels.clone();
+        patch(&mut round1, width, 0, 0, 256, 192, |_, _| noise(&mut seed));
+        // Round 2: solid top-right quadrant (fill).
+        let mut round2 = round1.clone();
+        patch(&mut round2, width, 256, 0, 256, 192, |_, _| {
+            [0, 0, 0xFF, 0xFF]
+        });
+        // Round 3: two-colour checker in the bottom-left (bit palette).
+        let mut round3 = round2.clone();
+        patch(&mut round3, width, 0, 192, 256, 192, |x, y| {
+            if (x + y) % 2 == 0 {
+                [0, 0, 0, 0xFF]
+            } else {
+                [0xFF, 0xFF, 0xFF, 0xFF]
+            }
+        });
+        // Round 4: eight colours in the bottom-right (byte palette).
+        let mut round4 = round3.clone();
+        patch(&mut round4, width, 256, 192, 256, 192, |x, _| {
+            let v = ((x / 16) % 8) as u8 * 36;
+            [v, v, v, 0xFF]
+        });
+        // Round 5: a structured multi-colour band (compressed copy): more
+        // colours than any palette, but patterned enough to compress, which
+        // is what the zlib streams carry best.
+        let mut round5 = round4.clone();
+        patch(&mut round5, width, 0, 96, 512, 192, |x, y| {
+            [
+                (x % 256) as u8,
+                (y % 256) as u8,
+                ((x + y) % 256) as u8,
+                0xFF,
+            ]
+        });
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let store = Arc::new(FrameStore::new());
+        store.publish(Arc::new(Frame::new(width, height, pixels.clone()).unwrap()));
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel(16);
+        let (remote_clipboard_tx, _remote_clipboard_rx) = tokio::sync::mpsc::channel(16);
+        let server_store = Arc::clone(&store);
+        let server_shutdown = Arc::clone(&shutdown);
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            configure_stream(&stream).unwrap();
+            let (_clipboard_tx, mut clipboard_rx) = tokio::sync::broadcast::channel(1);
+            let result = handle_client(
+                stream,
+                &server_store,
+                &RfbConfig {
+                    width: width as u16,
+                    height: height as u16,
+                    name: "test".to_string(),
+                    input_enabled: false,
+                    cursor_enabled: false,
+                    clipboard_enabled: false,
+                    max_clients: 4,
+                    encodings: None,
+                    client_timeout: Duration::ZERO,
+                    handshake_timeout: Duration::from_secs(60),
+                    compression_level: 1,
+                    authentication: None,
+                },
+                &server_shutdown,
+                Some(&input_tx),
+                Some(&remote_clipboard_tx),
+                &mut clipboard_rx,
+                None,
+                &AuthLimiter::new(),
+            );
+            if let Err(error) = result {
+                eprintln!("SERVER SIDE ERROR: {error:?}");
+            }
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+
+        // Version, "None" security, shared-flag, and ServerInit.
+        let mut version = [0u8; 12];
+        client.read_exact(&mut version).unwrap();
+        client.write_all(RFB_VERSION).unwrap();
+        let mut security = [0u8; 2];
+        client.read_exact(&mut security).unwrap();
+        assert_eq!(security, [1, 1]);
+        client.write_all(&[1]).unwrap();
+        let mut security_result = [0u8; 4];
+        client.read_exact(&mut security_result).unwrap();
+        client.write_all(&[1]).unwrap();
+        let mut server_init = [0u8; 24];
+        client.read_exact(&mut server_init).unwrap();
+        let name_len = u32::from_be_bytes(server_init[20..24].try_into().unwrap()) as usize;
+        let mut name = vec![0u8; name_len];
+        client.read_exact(&mut name).unwrap();
+
+        // Tight with a JPEG quality hint (level 6) and a compression-level
+        // hint (level 3).
+        let mut set_encodings = vec![2u8, 0, 0, 3];
+        set_encodings.extend_from_slice(&7i32.to_be_bytes()); // Tight
+        set_encodings.extend_from_slice(&(-26i32).to_be_bytes()); // quality 6
+        set_encodings.extend_from_slice(&(-253i32).to_be_bytes()); // level 3
+        client.write_all(&set_encodings).unwrap();
+
+        let mut streams: [flate2::Decompress; 4] =
+            std::array::from_fn(|_| flate2::Decompress::new(true));
+        let mut methods = [0usize; 4]; // fill, palette, jpeg, copy
+        let mut records = Vec::new();
+
+        let request = |incremental: bool| {
+            let mut request = vec![3u8, u8::from(incremental)];
+            request.extend_from_slice(&0u16.to_be_bytes());
+            request.extend_from_slice(&0u16.to_be_bytes());
+            request.extend_from_slice(&(width as u16).to_be_bytes());
+            request.extend_from_slice(&(height as u16).to_be_bytes());
+            request
+        };
+
+        // Round 0: full refresh of the noise frame (JPEG).
+        client.write_all(&request(false)).unwrap();
+        let frame = Arc::new(Frame::new(width, height, pixels.clone()).unwrap());
+        validate_tight_update(
+            &mut client,
+            &frame,
+            &mut streams,
+            &mut methods,
+            &mut records,
+        );
+
+        for frame_pixels in [&round1, &round2, &round3, &round4] {
+            let frame = Arc::new(Frame::new(width, height, frame_pixels.to_vec()).unwrap());
+            store.publish(Arc::clone(&frame));
+            client.write_all(&request(true)).unwrap();
+            validate_tight_update(
+                &mut client,
+                &frame,
+                &mut streams,
+                &mut methods,
+                &mut records,
+            );
+        }
+
+        // Drop both hints: the compression level returns to the configured
+        // one, which resets the streams, and the noise band goes out as
+        // compressed copy instead of JPEG.
+        let mut set_encodings = vec![2u8, 0, 0, 1];
+        set_encodings.extend_from_slice(&7i32.to_be_bytes()); // Tight
+        client.write_all(&set_encodings).unwrap();
+        let frame = Arc::new(Frame::new(width, height, round5.clone()).unwrap());
+        store.publish(Arc::clone(&frame));
+        client.write_all(&request(true)).unwrap();
+        validate_tight_update(
+            &mut client,
+            &frame,
+            &mut streams,
+            &mut methods,
+            &mut records,
+        );
+
+        drop(client);
+        server.join().unwrap();
+
+        assert!(methods[0] >= 1, "no fill rectangle was sent");
+        assert!(methods[1] >= 2, "no palette rectangles were sent");
+        assert!(methods[2] >= 2, "no JPEG rectangles were sent");
+        assert!(methods[3] >= 1, "no compressed copy rectangle was sent");
+
+        if let Ok(directory) = std::env::var("RVNC_TIGHT_DUMP") {
+            let mut manifest = String::new();
+            let mut wire = Vec::new();
+            let mut expected = Vec::new();
+            for record in &records {
+                manifest.push_str(&format!(
+                    "{} {} {} {} {} {} {}\n",
+                    record.x,
+                    record.y,
+                    record.width,
+                    record.height,
+                    record.payload.len(),
+                    record.method,
+                    if record.lossless { 1 } else { 0 },
+                ));
+                wire.extend_from_slice(&record.payload);
+                expected.extend_from_slice(&record.expected);
+            }
+            std::fs::write(format!("{directory}/manifest.txt"), manifest).unwrap();
+            std::fs::write(format!("{directory}/wire.bin"), wire).unwrap();
+            std::fs::write(format!("{directory}/expected.bin"), expected).unwrap();
+        }
+    }
+
+    /// One rectangle captured from the wire for the decoder oracle.
+    struct TightRecord {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        payload: Vec<u8>,
+        method: &'static str,
+        lossless: bool,
+        /// Expected BGRA pixels (first three bytes of each) of the frame the
+        /// rectangle was sent from.
+        expected: Vec<u8>,
+    }
+
+    /// Read one FramebufferUpdate of Tight rectangles and validate each
+    /// rectangle's wire structure and stream discipline.
+    fn validate_tight_update(
+        client: &mut TcpStream,
+        frame: &Frame,
+        streams: &mut [flate2::Decompress; 4],
+        methods: &mut [usize; 4],
+        records: &mut Vec<TightRecord>,
+    ) {
+        let mut header = [0u8; 4];
+        client.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0, "expected a FramebufferUpdate");
+        let rect_count = u16::from_be_bytes([header[2], header[3]]);
+        assert!(rect_count >= 1, "expected at least one rectangle");
+        for _ in 0..rect_count {
+            let mut rect = [0u8; 12];
+            client.read_exact(&mut rect).unwrap();
+            let x = u16::from_be_bytes([rect[0], rect[1]]) as u32;
+            let y = u16::from_be_bytes([rect[2], rect[3]]) as u32;
+            let width = u16::from_be_bytes([rect[4], rect[5]]) as usize;
+            let height = u16::from_be_bytes([rect[6], rect[7]]) as usize;
+            let encoding = i32::from_be_bytes(rect[8..12].try_into().unwrap());
+            assert_eq!(encoding, 7, "expected a Tight rectangle");
+            assert!(width <= 2048, "Tight rectangle wider than 2048");
+
+            let mut rec = Recorder {
+                client,
+                seen: Vec::new(),
+            };
+            let (method, lossless) = walk_tight_rect(&mut rec, width, height, streams);
+            let method_index = match method {
+                "fill" => 0,
+                "palette" => 1,
+                "jpeg" => 2,
+                _ => 3,
+            };
+            methods[method_index] += 1;
+
+            let mut expected = Vec::with_capacity(width * height * 3);
+            for row in y as usize..y as usize + height {
+                for column in x as usize..x as usize + width {
+                    let i = (row * frame.width as usize + column) * 4;
+                    expected.extend_from_slice(&frame.data[i..i + 3]);
+                }
+            }
+            records.push(TightRecord {
+                x,
+                y,
+                width: width as u32,
+                height: height as u32,
+                payload: rec.seen,
+                method,
+                lossless,
+                expected,
+            });
+        }
+    }
+
+    /// Reads rectangle bytes while recording them for the oracle dump.
+    struct Recorder<'a> {
+        client: &'a mut TcpStream,
+        seen: Vec<u8>,
+    }
+
+    impl Recorder<'_> {
+        fn read_exact(&mut self, buffer: &mut [u8]) {
+            self.client.read_exact(buffer).unwrap();
+            self.seen.extend_from_slice(buffer);
+        }
+    }
+
+    /// Consume one Tight rectangle's payload the way TigerVNC's reader does
+    /// and return its method ("fill", "palette", "jpeg", "copy") and whether
+    /// the pixels survive decoding unchanged.
+    fn walk_tight_rect(
+        rec: &mut Recorder<'_>,
+        width: usize,
+        height: usize,
+        streams: &mut [flate2::Decompress; 4],
+    ) -> (&'static str, bool) {
+        let mut control = [0u8; 1];
+        rec.read_exact(&mut control);
+        let control = control[0];
+        for index in 0..4 {
+            if control & (1 << index) != 0 {
+                streams[index] = flate2::Decompress::new(true);
+            }
+        }
+        match control >> 4 {
+            0x8 => {
+                let mut pixel = [0u8; 3];
+                rec.read_exact(&mut pixel);
+                ("fill", true)
+            }
+            0x9 => {
+                let length = read_compact_length(rec);
+                let mut jpeg = vec![0u8; length];
+                rec.read_exact(&mut jpeg);
+                assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "JPEG SOI");
+                assert_eq!(&jpeg[length - 2..], &[0xFF, 0xD9], "JPEG EOI");
+                ("jpeg", false)
+            }
+            0xA | 0xE => panic!("basic-without-zlib must not be used"),
+            method => {
+                let stream_index = (method & 0x03) as usize;
+                let filter = if method & 0x04 != 0 {
+                    let mut filter = [0u8; 1];
+                    rec.read_exact(&mut filter);
+                    filter[0]
+                } else {
+                    0
+                };
+                assert_ne!(filter, 2, "the gradient filter must not be used");
+                let (palette, data_size) = match filter {
+                    1 => {
+                        let mut count = [0u8; 1];
+                        rec.read_exact(&mut count);
+                        let colors = count[0] as usize + 1;
+                        assert!((2..=256).contains(&colors));
+                        let mut entries = vec![0u8; colors * 3];
+                        rec.read_exact(&mut entries);
+                        let row_size = if colors <= 2 { (width + 7) / 8 } else { width };
+                        (Some(colors), height * row_size)
+                    }
+                    0 => (None, height * width * 3),
+                    other => panic!("unknown Tight filter {other}"),
+                };
+                if data_size < 12 {
+                    let mut raw = vec![0u8; data_size];
+                    rec.read_exact(&mut raw);
+                } else {
+                    let length = read_compact_length(rec);
+                    let mut chunk = vec![0u8; length];
+                    rec.read_exact(&mut chunk);
+                    assert!(
+                        chunk.ends_with(&[0x00, 0x00, 0xFF, 0xFF]),
+                        "chunk must end at one sync-flush boundary"
+                    );
+                    let mut scratch = vec![0u8; data_size + 64];
+                    let before = streams[stream_index].total_out();
+                    let mut offset = 0;
+                    while offset < chunk.len() {
+                        let input_before = streams[stream_index].total_in();
+                        streams[stream_index]
+                            .decompress(
+                                &chunk[offset..],
+                                &mut scratch,
+                                flate2::FlushDecompress::Sync,
+                            )
+                            .unwrap();
+                        let consumed = (streams[stream_index].total_in() - input_before) as usize;
+                        offset += consumed;
+                        assert!(consumed > 0, "zlib stream made no progress");
+                    }
+                    loop {
+                        let produced_before = streams[stream_index].total_out();
+                        streams[stream_index]
+                            .decompress(&[], &mut scratch, flate2::FlushDecompress::Sync)
+                            .unwrap();
+                        if streams[stream_index].total_out() == produced_before {
+                            break;
+                        }
+                    }
+                    let decoded = streams[stream_index].total_out() - before;
+                    assert_eq!(
+                        decoded as usize, data_size,
+                        "chunk must decode to exactly its own data"
+                    );
+                }
+                (if palette.is_some() { "palette" } else { "copy" }, true)
+            }
+        }
+    }
+
+    fn read_compact_length(rec: &mut Recorder<'_>) -> usize {
+        let mut first = [0u8; 1];
+        rec.read_exact(&mut first);
+        if first[0] & 0x80 == 0 {
+            return first[0] as usize;
+        }
+        let mut second = [0u8; 1];
+        rec.read_exact(&mut second);
+        if second[0] & 0x80 == 0 {
+            return ((first[0] & 0x7f) as usize) | ((second[0] as usize) << 7);
+        }
+        let mut third = [0u8; 1];
+        rec.read_exact(&mut third);
+        ((first[0] & 0x7f) as usize)
+            | (((second[0] & 0x7f) as usize) << 7)
+            | ((third[0] as usize) << 14)
     }
 
     #[test]

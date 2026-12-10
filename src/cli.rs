@@ -59,6 +59,7 @@ pub const MAX_CLIENTS_LIMIT: usize = 10;
 pub enum RfbEncoding {
     Raw,
     Hextile,
+    Tight,
     Zlib,
     Zrle,
     CopyRect,
@@ -69,6 +70,7 @@ impl RfbEncoding {
         match value {
             "raw" => Some(Self::Raw),
             "hextile" => Some(Self::Hextile),
+            "tight" => Some(Self::Tight),
             "zlib" => Some(Self::Zlib),
             "zrle" => Some(Self::Zrle),
             "copyrect" => Some(Self::CopyRect),
@@ -914,7 +916,7 @@ fn parse_encodings(value: &str) -> Result<Vec<RfbEncoding>, CliError> {
     for item in value.split(',') {
         let encoding = RfbEncoding::parse(item).ok_or({
             CliError::IncompatibleOptions(
-                "invalid encoding; expected raw, hextile, zlib, zrle, or copyrect",
+                "invalid encoding; expected raw, hextile, tight, zlib, zrle, or copyrect",
             )
         })?;
         if encodings.contains(&encoding) {
@@ -1062,7 +1064,7 @@ Options:
   --client-timeout <SEC>   Disconnect clients idle this long (default: 300, 0 disables)
                            Idle means no messages and no pending update request
   --handshake-timeout <SEC> Authentication and initialization timeout (default: 30)
-  --compression-level <0-9> Zlib/ZRLE deflate level (default: 6)
+  --compression-level <0-9> Zlib/ZRLE/Tight deflate level (default: 6)
                             Level 1-3 is recommended for fast local networks
   --capture-probe <PATH>   Capture one frame to a PPM file and exit
   --config <PATH>          Load JSON settings (default: ~/.config/rvncserver/config.json)
@@ -1088,6 +1090,7 @@ Options:
   --enable-clipboard       Request portal permission for clipboard sharing
   --disable-clipboard      Disable clipboard sharing from the config file
   --encodings <LIST>       Allowed encodings, comma-separated (must include raw)
+                           Names: raw, hextile, tight, zlib, zrle, copyrect
   -h, --help               Print this help
   -V, --version            Print the application version
 
@@ -1380,7 +1383,7 @@ mod tests {
         assert_eq!(
             parse(&["--encodings", "raw,unknown"]),
             Err(CliError::IncompatibleOptions(
-                "invalid encoding; expected raw, hextile, zlib, zrle, or copyrect"
+                "invalid encoding; expected raw, hextile, tight, zlib, zrle, or copyrect"
             ))
         );
     }

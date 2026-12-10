@@ -28,6 +28,7 @@ use super::damage::{
 };
 use super::hextile::send_hextile_rectangle;
 use super::pixel::PixelFormat;
+use super::tight::{MAX_TIGHT_WIDTH, TightState, send_tight_rectangle};
 use super::zrle::send_zrle_rectangle;
 use super::{
     INITIAL_FRAME_TIMEOUT, WAIT_SLICE, invalid_data, read_u8, read_u16, send_empty_update,
@@ -65,12 +66,23 @@ const ENCODING_RAW: i32 = 0;
 
 pub(super) const ENCODING_HEXTILE: i32 = 5;
 
+pub(super) const ENCODING_TIGHT: i32 = 7;
+
 pub(super) const ENCODING_ZRLE: i32 = 16;
+
+/// Pseudo-encoding range announcing a JPEG quality hint: -23 is the highest
+/// quality, -32 the lowest.
+const ENCODING_JPEG_QUALITY: std::ops::RangeInclusive<i32> = -32..=-23;
+
+/// Pseudo-encoding range announcing a compression-level hint: -247 is the
+/// highest level, -256 the lowest.
+const ENCODING_COMPRESSION_LEVEL: std::ops::RangeInclusive<i32> = -256..=-247;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Encoding {
     Raw,
     Hextile,
+    Tight,
     Zlib,
     Zrle,
 }
@@ -80,6 +92,7 @@ impl Encoding {
         match self {
             Self::Raw => ENCODING_RAW,
             Self::Hextile => ENCODING_HEXTILE,
+            Self::Tight => ENCODING_TIGHT,
             Self::Zlib => ENCODING_ZLIB,
             Self::Zrle => ENCODING_ZRLE,
         }
@@ -111,6 +124,7 @@ pub(super) struct ClientUpdateState {
     pub(super) full_refresh_allowed_at: Option<Instant>,
     pub(super) zrle_compressor: StreamCompressor,
     pub(super) zlib_compressor: StreamCompressor,
+    pub(super) tight: TightState,
     pub(super) client_pixels: Option<Vec<[u8; 4]>>,
     pub(super) cursor_enabled: bool,
     pub(super) rich_cursor_enabled: bool,
@@ -134,6 +148,11 @@ pub(super) struct EncodingPreferences {
     pub(super) rich_cursor: bool,
     pub(super) pointer_pos: bool,
     pub(super) desktop_size: bool,
+    /// JPEG quality hint 0-9 (9 is highest) from the quality pseudo-encodings.
+    pub(super) jpeg_quality: Option<u8>,
+    /// Compression-level hint 0-9 (9 is highest) from the level
+    /// pseudo-encodings.
+    pub(super) compression_level: Option<u8>,
 }
 
 #[cfg(test)]
@@ -150,6 +169,8 @@ pub(super) fn select_encodings_with_allowlist(
     let mut rich_cursor = false;
     let mut pointer_pos = false;
     let mut desktop_size = false;
+    let mut jpeg_quality = None;
+    let mut compression_level = None;
     for encoding in encodings.chunks_exact(4) {
         let value = i32::from_be_bytes([encoding[0], encoding[1], encoding[2], encoding[3]]);
         if value == ENCODING_RICH_CURSOR {
@@ -164,6 +185,16 @@ pub(super) fn select_encodings_with_allowlist(
             desktop_size = true;
             continue;
         }
+        if ENCODING_JPEG_QUALITY.contains(&value) {
+            // -23 is the highest quality, -32 the lowest.
+            jpeg_quality = Some((value + 32) as u8);
+            continue;
+        }
+        if ENCODING_COMPRESSION_LEVEL.contains(&value) {
+            // -247 is the highest level, -256 the lowest.
+            compression_level = Some((value + 256) as u8);
+            continue;
+        }
         let candidate = match value {
             ENCODING_COPY_RECT => {
                 copy_rect =
@@ -171,6 +202,7 @@ pub(super) fn select_encodings_with_allowlist(
                 None
             }
             ENCODING_HEXTILE => Some(Encoding::Hextile),
+            ENCODING_TIGHT => Some(Encoding::Tight),
             ENCODING_ZLIB => Some(Encoding::Zlib),
             ENCODING_ZRLE => Some(Encoding::Zrle),
             ENCODING_RAW => Some(Encoding::Raw),
@@ -182,6 +214,9 @@ pub(super) fn select_encodings_with_allowlist(
             }
             Some(Encoding::Hextile) => {
                 allowed.is_none_or(|encodings| encodings.contains(&RfbEncoding::Hextile))
+            }
+            Some(Encoding::Tight) => {
+                allowed.is_none_or(|encodings| encodings.contains(&RfbEncoding::Tight))
             }
             Some(Encoding::Zlib) => {
                 allowed.is_none_or(|encodings| encodings.contains(&RfbEncoding::Zlib))
@@ -207,6 +242,8 @@ pub(super) fn select_encodings_with_allowlist(
             rich_cursor,
             pointer_pos,
             desktop_size,
+            jpeg_quality,
+            compression_level,
         })
         .ok_or_else(|| invalid_data("client did not offer a supported framebuffer encoding"))
 }
@@ -503,6 +540,31 @@ pub(super) fn sync_session_size(
     Ok(true)
 }
 
+/// Split rectangles wider than [`MAX_TIGHT_WIDTH`] into vertical strips, as
+/// the Tight encoding requires. Narrow rectangles are returned unchanged.
+fn split_tight_rectangles(rectangles: &[DamageRect]) -> std::borrow::Cow<'_, [DamageRect]> {
+    if rectangles.iter().all(|rect| rect.width <= MAX_TIGHT_WIDTH) {
+        return std::borrow::Cow::Borrowed(rectangles);
+    }
+    let mut strips = Vec::with_capacity(rectangles.len());
+    for rect in rectangles {
+        let mut x = rect.x;
+        let mut remaining = rect.width;
+        while remaining > 0 {
+            let width = remaining.min(MAX_TIGHT_WIDTH);
+            strips.push(DamageRect {
+                x,
+                y: rect.y,
+                width,
+                height: rect.height,
+            });
+            x = x.saturating_add(width);
+            remaining -= width;
+        }
+    }
+    std::borrow::Cow::Owned(strips)
+}
+
 pub(super) fn send_update(
     stream: &mut (impl Read + Write),
     frame: &Frame,
@@ -515,6 +577,16 @@ pub(super) fn send_update(
     if rectangles.len() > MAX_UPDATE_RECTS {
         return Err(invalid_data("too many rectangles in framebuffer update"));
     }
+    // Tight rectangles cannot exceed MAX_TIGHT_WIDTH pixels in width, so wide
+    // damage rectangles go out as several strips. The split changes only how
+    // the same pixels are framed on the wire.
+    let split_rectangles;
+    let rectangles: &[DamageRect] = if state.encoding == Encoding::Tight {
+        split_rectangles = split_tight_rectangles(rectangles);
+        split_rectangles.as_ref()
+    } else {
+        rectangles
+    };
 
     let send_cursor = state.cursor_enabled
         && state.rich_cursor_enabled
@@ -639,6 +711,21 @@ pub(super) fn send_update(
                 *rect,
                 state.pixel_format,
                 &mut state.zlib_compressor,
+                shutdown,
+            )?;
+            if shadow_enabled {
+                update_client_shadow(&view, *rect, state.pixel_format, &mut state.client_pixels)?;
+            }
+            continue;
+        }
+
+        if state.encoding == Encoding::Tight {
+            send_tight_rectangle(
+                stream,
+                &view,
+                *rect,
+                state.pixel_format,
+                &mut state.tight,
                 shutdown,
             )?;
             if shadow_enabled {
@@ -1431,6 +1518,7 @@ pub(crate) fn test_update_state(encoding: Encoding, copy_rect_enabled: bool) -> 
         full_refresh_allowed_at: None,
         zrle_compressor: StreamCompressor::new(Compression::default()),
         zlib_compressor: StreamCompressor::new(Compression::default()),
+        tight: TightState::new(1),
         client_pixels: None,
         cursor_enabled: false,
         rich_cursor_enabled: false,
@@ -1731,6 +1819,8 @@ mod tests {
                 rich_cursor: false,
                 pointer_pos: false,
                 desktop_size: false,
+                jpeg_quality: None,
+                compression_level: None,
             }
         );
         let raw_only = [RfbEncoding::Raw];
@@ -1742,9 +1832,46 @@ mod tests {
                 rich_cursor: false,
                 pointer_pos: false,
                 desktop_size: false,
+                jpeg_quality: None,
+                compression_level: None,
             }
         );
         assert!(select_encodings(&42i32.to_be_bytes()).is_err());
+    }
+
+    #[test]
+    fn negotiates_tight_and_reads_compression_hints() {
+        // Tight first in preference order, with quality and level hints.
+        let mut offered = ENCODING_TIGHT.to_be_bytes().to_vec();
+        offered.extend_from_slice(&ENCODING_ZRLE.to_be_bytes());
+        offered.extend_from_slice(&(-23i32).to_be_bytes()); // JPEG quality 9
+        offered.extend_from_slice(&(-256i32).to_be_bytes()); // level 0
+        let preferences = select_encodings(&offered).unwrap();
+        assert_eq!(preferences.preferred, Encoding::Tight);
+        assert_eq!(preferences.jpeg_quality, Some(9));
+        assert_eq!(preferences.compression_level, Some(0));
+
+        // Boundaries of the hint ranges are accepted, neighbours ignored.
+        let mut offered = ENCODING_TIGHT.to_be_bytes().to_vec();
+        offered.extend_from_slice(&(-32i32).to_be_bytes()); // quality 0
+        offered.extend_from_slice(&(-247i32).to_be_bytes()); // level 9
+        offered.extend_from_slice(&(-22i32).to_be_bytes()); // outside
+        offered.extend_from_slice(&(-33i32).to_be_bytes()); // outside
+        offered.extend_from_slice(&(-246i32).to_be_bytes()); // outside
+        offered.extend_from_slice(&(-257i32).to_be_bytes()); // outside
+        let preferences = select_encodings(&offered).unwrap();
+        assert_eq!(preferences.jpeg_quality, Some(0));
+        assert_eq!(preferences.compression_level, Some(9));
+
+        // The allowlist can exclude Tight entirely.
+        let offered = ENCODING_TIGHT.to_be_bytes();
+        let raw_only = [RfbEncoding::Raw];
+        assert_eq!(
+            select_encodings_with_allowlist(&offered, Some(&raw_only))
+                .unwrap()
+                .preferred,
+            Encoding::Raw
+        );
     }
 
     #[test]

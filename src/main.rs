@@ -683,6 +683,7 @@ fn active_config_json(config: &Config) -> io::Result<String> {
             .map(|encoding| match encoding {
                 RfbEncoding::Raw => "raw",
                 RfbEncoding::Hextile => "hextile",
+                RfbEncoding::Tight => "tight",
                 RfbEncoding::Zlib => "zlib",
                 RfbEncoding::Zrle => "zrle",
                 RfbEncoding::CopyRect => "copyrect",
