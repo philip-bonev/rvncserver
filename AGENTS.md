@@ -450,7 +450,12 @@ After making changes:
 2. Run `cargo check`.
 3. Run the existing tests with `cargo test`, where applicable.
 4. Run additional targeted tests when appropriate.
-5. Report any checks that could not be run and explain why.
+5. Synchronize `README.md` in the same change. Any change to behavior, CLI
+   options, defaults, configuration, dependencies, limitations, tested
+   environments, or project layout must be reflected in the README before the
+   change is considered complete. Never leave documentation for a later
+   change.
+6. Report any checks that could not be run and explain why.
 
 Do not upgrade dependencies or regenerate the lockfile unnecessarily.
 
@@ -535,7 +540,9 @@ A change is complete when:
   and carry hostile-input tests where that section requires them.
 - Relevant tests pass.
 - Formatting and compilation checks pass where applicable.
-- Documentation is updated when behavior or configuration changes.
+- `README.md` is synchronized with the code in the same change: behavior, CLI
+  options, defaults, configuration keys, dependencies, limitations, tested
+  environments, and project layout all match what the code actually does.
 - Unsupported behavior and known limitations are documented.
 - No unrelated modifications have been introduced.
 
