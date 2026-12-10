@@ -44,6 +44,53 @@ macro_rules! timestamped_log {
     }};
 }
 
+/// Logical CPUs usable by this process: hardware threads as the kernel sees
+/// them, restricted by CPU affinity or cgroup limits.
+pub fn logical_cpus() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Physical CPU cores, counting hyperthreading siblings once. Falls back to
+/// the logical count when the CPU topology cannot be read, and never exceeds
+/// it, since a restricted environment may expose fewer CPUs than cores.
+pub fn physical_cpus() -> usize {
+    let logical = logical_cpus();
+    let mut cores = std::collections::BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("cpu") || !name[3..].bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let topology = entry.path().join("topology");
+            let package = std::fs::read_to_string(topology.join("physical_package_id"));
+            let core = std::fs::read_to_string(topology.join("core_id"));
+            if let (Ok(package), Ok(core)) = (package, core) {
+                cores.insert((package.trim().to_string(), core.trim().to_string()));
+            }
+        }
+    }
+    match cores.len() {
+        0 => logical,
+        count => count.min(logical).max(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cpu_counts_are_sane() {
+        assert!(crate::logical_cpus() >= 1);
+        let physical = crate::physical_cpus();
+        assert!(physical >= 1);
+        assert!(physical <= crate::logical_cpus());
+    }
+}
+
 /// Log a failure that ends work: panics, rejected clients, broken sessions.
 #[macro_export]
 macro_rules! log_error {

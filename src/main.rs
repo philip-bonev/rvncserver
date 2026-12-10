@@ -112,7 +112,11 @@ fn main() -> ExitCode {
                         report.started();
                     }
                 };
+                // One runtime worker per physical core: the runtime only
+                // plumbs portal, capture and input events, and hyperthreading
+                // siblings stay free for the encoder.
                 match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(rvncserver::physical_cpus())
                     .enable_all()
                     .build()
                 {

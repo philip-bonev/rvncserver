@@ -961,20 +961,13 @@ fn trim_redundant_sync_markers(chunk: &mut Vec<u8>) {
     }
 }
 
-/// Maximum worker threads used to build encoded rectangle data. Encoding is
-/// split across at most this many threads so a busy session keeps headroom
-/// for capture and the client loop.
-const MAX_ENCODING_WORKERS: usize = 4;
-
 /// Worker count for splitting encoding work across threads: at most one
-/// worker per `min_per_worker` work items so small pieces stay inline, at
-/// most [`MAX_ENCODING_WORKERS`], and never more than the core count minus
-/// one.
+/// worker per `min_per_worker` work items so small pieces stay inline, and
+/// at most one per physical core minus one — hyperthreading siblings do not
+/// help the compute-bound encoder, and one core stays free for capture and
+/// the client loop.
 pub(super) fn encoding_workers(work_items: usize, min_per_worker: usize) -> usize {
-    let cores = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1);
-    let by_cores = cores.saturating_sub(1).clamp(1, MAX_ENCODING_WORKERS);
+    let by_cores = crate::physical_cpus().saturating_sub(1).max(1);
     let by_work = work_items / min_per_worker.max(1);
     by_cores.min(by_work.max(1))
 }
