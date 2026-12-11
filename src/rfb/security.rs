@@ -401,7 +401,7 @@ pub(super) fn negotiate_apple_dh(
     expected_username: &[u8],
     expected_password: &[u8],
     shutdown: &AtomicBool,
-) -> io::Result<()> {
+) -> io::Result<AppleSessionKey> {
     const PRIME_HEX: &str = concat!(
         "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1",
         "29024E088A67CC74020BBEA63B139B22514A08798E3404DD",
@@ -469,11 +469,10 @@ pub(super) fn negotiate_apple_dh(
     }
     shared_256[256 - shared.len()..].copy_from_slice(&shared);
     shared.fill(0);
-    let mut key = Md5::digest(shared_256);
+    let key = AppleSessionKey(Md5::digest(shared_256).into());
     shared_256.fill(0);
-    let cipher = Aes128::new_from_slice(&key)
+    let cipher = Aes128::new_from_slice(&key.0)
         .map_err(|_| invalid_data("could not initialize Apple DH AES cipher"))?;
-    key.fill(0);
     for block in response[..128].chunks_exact_mut(16) {
         let mut aes_block = aes::Block::default();
         aes_block.copy_from_slice(block);
@@ -488,12 +487,36 @@ pub(super) fn negotiate_apple_dh(
     response.fill(0);
     write_auth_result(stream, authenticated, true, shutdown)?;
     if authenticated {
-        Ok(())
+        Ok(key)
     } else {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Apple DH credentials rejected",
         ))
+    }
+}
+
+/// The AES-128 key the Apple DH exchange produces: MD5 of the shared secret.
+/// Besides the login block it decrypts the viewer's `EncryptedInputEvent`
+/// blocks, so it lives as long as the session and is zeroized afterwards.
+pub(super) struct AppleSessionKey([u8; 16]);
+
+impl AppleSessionKey {
+    /// Decrypt one AES-128-ECB block in place.
+    pub(super) fn decrypt_block(&self, block: &mut [u8; 16]) -> io::Result<()> {
+        let cipher = Aes128::new_from_slice(&self.0)
+            .map_err(|_| invalid_data("could not initialize Apple DH AES cipher"))?;
+        let mut aes_block = aes::Block::default();
+        aes_block.copy_from_slice(block);
+        cipher.decrypt_block(&mut aes_block);
+        block.copy_from_slice(&aes_block);
+        Ok(())
+    }
+}
+
+impl Drop for AppleSessionKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 

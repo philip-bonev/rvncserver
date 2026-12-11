@@ -260,15 +260,26 @@ clients whose enabled security types reach VeNCrypt first); RFB 3.3 clients use
 plaintext VNC. When using the two-line credential file, VNC mode uses the second
 line as the password.
 
-Apple's legacy DH authentication is experimental and currently not working
-with macOS Screen Sharing. It can be selected with `--auth apple-dh` or
+Apple's legacy DH authentication is experimental and can be selected with
+`--auth apple-dh` or
 `"auth_mode": "apple-dh"` for testing. It requires an owner-only credential
 file with username and password on separate lines (each 1 to 64 bytes and
 without NUL bytes, which the fixed-width wire fields cannot carry), and
-advertises Apple's non-standard `RFB 003.889` version and SecurityType 30. Even
-if authentication succeeds, Apple-specific RFB messages are not fully
-implemented, so the session may disconnect. The DH/AES exchange protects only
-credentials; framebuffer, input, and clipboard traffic remain unencrypted.
+advertises Apple's non-standard `RFB 003.889` version and SecurityType 30.
+The server implements Apple's extended ServerInit, push framebuffer updates,
+session mode messages, and DH-key-encrypted keyboard/pointer input. Apple
+button-mask bits 2 and 3 are translated to the RFB middle/right convention.
+Apple's `SetEncryption` record layer is not implemented, so it is not
+advertised or accepted; framebuffer and other session traffic remain
+unencrypted after login. Apple's gesture/scroll extension (message 0x17) is
+not implemented. When clipboard sharing is enabled, Apple DH sessions use
+Apple's `AutoPasteboard` and compressed pasteboard-archive messages rather
+than standard `ClientCutText`/`ServerCutText`. Archive input and output are
+bounded to 8 MiB per archive and 1 MiB of UTF-8 text, and covered by
+protocol tests. Clipboard transfer was verified live with macOS Screen
+Sharing in both directions, including Cyrillic text. Host-to-client clipboard
+changes use Apple's two-step promise/fetch exchange; other formats are ignored,
+and only UTF-8 text is transferred.
 
 Use `--help` for the complete command-line interface.
 
@@ -291,7 +302,10 @@ This captures one normalized frame and writes it as a binary PPM file.
   are configured; VNC mode also offers plaintext fallback, including the
   VeNCrypt `VncAuth` sub-type
 - Experimental Apple DH authentication (SecurityType 30 and RFB 3.889), opt-in
-  with `--auth apple-dh`; currently not working with macOS Screen Sharing
+  with `--auth apple-dh`; extended ServerInit, push updates, encrypted
+  key/pointer input are implemented and verified live with macOS Screen
+  Sharing. With clipboard enabled, Apple pasteboard archive text transfer has
+  also been verified live in both directions, including Cyrillic text.
 - Up to `max_clients` simultaneous clients (default 4, maximum 10); excess
   connections are rejected with an RFB failure reason
 - 8-, 16-, and 32-bit true-color client pixel formats, including RGB332,
@@ -316,7 +330,8 @@ This captures one normalized frame and writes it as a binary PPM file.
   left/middle/right mouse buttons, buttons 4-7 are wheel steps
   (up/down/left/right), and button 8 is the Back button
 - Bidirectional text clipboard transfer through the portal when
-  `--enable-clipboard` is set
+  `--enable-clipboard` is set. Standard RFB clients use CutText; Apple DH
+  sessions use Apple's pasteboard archive messages.
 - Full responses for non-incremental requests and damage-region rectangles for
   incremental requests. Damage regions come from PipeWire metadata when the
   producer supplies it and are computed by comparing frames otherwise, so a
@@ -416,16 +431,17 @@ fill and JPEG rectangles do not use it.
 - Plain VNC mode is unencrypted, uses obsolete DES, truncates password security
   to at most 8 bytes, and permits offline guessing from captured challenges. Do
   not use it on untrusted networks.
-- Apple DH mode is experimental and currently not working with macOS Screen
-  Sharing. Apple-specific client messages remain unsupported. The mode does
-  not encrypt session traffic.
+- Apple DH mode is experimental. The Apple `SetEncryption` record layer and
+  the gesture/scroll extension (message 0x17) are unsupported. DH protects
+  authentication only; framebuffer and session traffic are unencrypted.
+  Verified live with macOS Screen Sharing in December 2026: authentication,
+  push updates, mouse/keyboard input, and bidirectional pasteboard archive
+  text work in a stable session. Cyrillic clipboard text was also verified.
 - VeNCrypt requires RFB 3.8; plaintext VNC Authentication also supports RFB 3.3.
 - macOS Screen Sharing works as a client with VNC Authentication. It does not
-  implement VeNCrypt, so use `--auth vnc` with it. It does not synchronize the
-  clipboard: the server implements the plain RFB `ClientCutText`/`ServerCutText`
-  messages, and this client exchanges no clipboard text through them (observed
-  with macOS Screen Sharing in December 2026). Clipboard sharing requires a
-  client that uses the plain RFB clipboard messages, such as TigerVNC.
+  implement VeNCrypt, so use `--auth vnc` with it. Clipboard text was not
+  observed in either direction in tested VNC-auth sessions; Apple DH mode
+  uses a separate native pasteboard protocol.
 - VeNCrypt X509Plain client compatibility varies; use a client that supports
   this subtype. Authentication attempts are
   rate-limited: five failures within a minute lock the peer out for five
@@ -470,7 +486,9 @@ fill and JPEG rectangles do not use it.
   such clients because the server cannot verify their composited pixels.
 - Input and clipboard forwarding are disabled by default and require explicit
   CLI opt-in and portal permission. Clipboard support is text-only; RFB's
-  Latin-1 text is converted to/from UTF-8 for the desktop portal.
+  Latin-1 CutText is converted to/from UTF-8 for the desktop clipboard.
+  Apple DH pasteboard archives carry UTF-8 directly, preserving non-Latin
+  scripts such as Cyrillic.
 - Tight rectangles are at most 2048 pixels wide and wider damage rectangles
   are split into strips. The palette and copy filters are used; the gradient
   filter is never emitted, so clients never need to apply it. JPEG is used
@@ -550,8 +568,10 @@ fill and JPEG rectangles do not use it.
   keyboard and pointer input (including modifiers and special keys), and
   connection handling were exercised through it — including sustained
   day-to-day development done over the VNC session itself. It connects with
-  VNC Authentication over the RFB 3.3 plaintext path and does not exchange
-  clipboard text with this server in either direction.
+  VNC Authentication over the RFB 3.3 plaintext path. Clipboard was not
+  observed crossing the VNC-auth session. Apple DH pasteboard archive
+  interoperability, including bidirectional Cyrillic text, was verified
+  separately.
 - TigerVNC Java viewer v1.16.2 (20260326) was verified in December 2026
   against `auth_mode: "vnc"` with TLS configured: RFB 3.8, VeNCrypt with the
   `X509Vnc` sub-type, and — with X.509 and anonymous TLS disabled in the

@@ -109,6 +109,51 @@ pub(super) struct PendingUpdate {
     pub(super) full: bool,
 }
 
+/// Server-push updates armed by Apple RFB 3.889's `AutoFrameBufferUpdate`:
+/// the server keeps sending the region's changes without further requests,
+/// at most one update per `interval`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ArmedPush {
+    pub(super) interval: Duration,
+    pub(super) rect: DamageRect,
+    /// No pushed update goes out before this instant.
+    pub(super) next_push: Instant,
+}
+
+impl ClientUpdateState {
+    /// Arm push updates for `rect` and queue the first one immediately.
+    pub(super) fn arm_push(&mut self, interval: Duration, rect: DamageRect) {
+        self.armed = Some(ArmedPush {
+            interval,
+            rect,
+            next_push: Instant::now(),
+        });
+        self.pending_update = Some(PendingUpdate { rect, full: false });
+    }
+
+    /// Disarm push updates (Apple's pause sends an all-ones interval).
+    pub(super) fn disarm_push(&mut self) {
+        self.armed = None;
+    }
+
+    /// Queue the next pushed update once the armed interval has elapsed
+    /// since the last one finished. Client requests take priority: pushed
+    /// updates are only synthesized when no request is outstanding.
+    pub(super) fn arm_push_if_due(&mut self) {
+        if self.pending_update.is_some() {
+            return;
+        }
+        if let Some(armed) = &self.armed
+            && Instant::now() >= armed.next_push
+        {
+            self.pending_update = Some(PendingUpdate {
+                rect: armed.rect,
+                full: false,
+            });
+        }
+    }
+}
+
 pub(super) struct ClientUpdateState {
     pub(super) encoding: Encoding,
     pub(super) copy_rect_enabled: bool,
@@ -122,6 +167,8 @@ pub(super) struct ClientUpdateState {
     /// allows one immediately. Cleared when the framebuffer is invalidated
     /// by a desktop resize, which only the compositor can cause.
     pub(super) full_refresh_allowed_at: Option<Instant>,
+    /// Apple RFB 3.889 push updates armed by `AutoFrameBufferUpdate`.
+    pub(super) armed: Option<ArmedPush>,
     pub(super) zrle_compressor: StreamCompressor,
     pub(super) zlib_compressor: StreamCompressor,
     pub(super) tight: TightState,
@@ -458,6 +505,11 @@ pub(super) fn service_pending_update(
     send_update(stream, &frame, &updates, state, shutdown)?;
     subtract_damage(&mut state.pending_damage, requested);
     state.pending_update = None;
+    // Apple-style push updates pace themselves from the finish of the
+    // previous update, not from when the damage appeared.
+    if let Some(armed) = &mut state.armed {
+        armed.next_push = Instant::now() + armed.interval;
+    }
     Ok(())
 }
 
@@ -1528,6 +1580,7 @@ pub(crate) fn test_update_state(encoding: Encoding, copy_rect_enabled: bool) -> 
         sent_cursor_position_sequence: 0,
         drawn_cursor: None,
         desktop_size_enabled: false,
+        armed: None,
         session_size: (1, 1),
     }
 }

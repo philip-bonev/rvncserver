@@ -24,6 +24,7 @@
 //! - [`encoding`] encodes framebuffer updates and schedules updates.
 //! - [`listener`] manages the TCP listener and per-client worker threads.
 
+mod apple_clipboard;
 mod auth;
 mod damage;
 mod encoding;
@@ -45,7 +46,7 @@ use std::time::{Duration, Instant};
 use flate2::Compression;
 
 use crate::cli::RfbEncoding;
-use crate::framebuffer::FrameStore;
+use crate::framebuffer::{DamageRect, FrameStore};
 use crate::input::ClientEvent;
 
 use encoding::{
@@ -54,8 +55,8 @@ use encoding::{
 };
 use pixel::{PixelFormat, server_pixel_format};
 use security::{
-    AuthLimiter, SECURITY_TYPE_NONE, negotiate_apple_dh, negotiate_vencrypt, negotiate_vnc_auth,
-    negotiate_vnc_tls_with_fallback,
+    AppleSessionKey, AuthLimiter, SECURITY_TYPE_NONE, negotiate_apple_dh, negotiate_vencrypt,
+    negotiate_vnc_auth, negotiate_vnc_tls_with_fallback,
 };
 use tight::TightState;
 
@@ -256,11 +257,16 @@ fn handle_client(
             Err(_) => {}
         }
     }
-    let mut stream = authentication?;
+    let (mut stream, apple_key) = authentication?;
 
-    // ClientInit: shared flag. Clients are always served concurrently, so the
+    // ClientInit: shared flag plus Apple RFB 3.889's extended-ServerInit
+    // request (0x80). Clients are always served concurrently, so the shared
     // flag does not disconnect existing clients.
-    let _shared = read_u8(&mut stream, shutdown)?;
+    let client_init = read_u8(&mut stream, shutdown)?;
+    let extended_server_init = client_init & 0x80 != 0;
+    if client_init & 0x40 != 0 {
+        crate::log_debug!("rfb: client asked for Apple session-select; not supported");
+    }
 
     // The session is established once the client has authenticated and sent
     // ClientInit, so only now does it count against `max_clients`. Completing
@@ -275,6 +281,9 @@ fn handle_client(
         config.width,
         config.height,
         &config.name,
+        extended_server_init,
+        config.input_enabled,
+        config.clipboard_enabled,
         shutdown,
     )?;
 
@@ -298,15 +307,22 @@ fn handle_client(
         sent_cursor_position_sequence: 0,
         drawn_cursor: None,
         desktop_size_enabled: false,
+        armed: None,
         session_size: (config.width, config.height),
     };
     let mut last_client_message = Instant::now();
     let mut keyboard_input_warned = false;
     let mut pointer_input_warned = false;
+    let mut observe_only = false;
     let mut received_button_mask = 0u8;
     let mut key_events: usize = 0;
     let mut key_event_report = Instant::now();
     let mut cut_text = CutTextLimiter::new();
+    let mut apple_misc_status_supported = false;
+    let mut apple_pasteboard_started = false;
+    let mut latest_local_clipboard: Option<Vec<u8>> = None;
+    let mut apple_clipboard_session_id = [0u8; 4];
+    let mut apple_promise_retry_sent = false;
     let mut held_input = if config.input_enabled {
         input_tx.map(|sender| ClientInputGuard::new(sender, shutdown))
     } else {
@@ -321,8 +337,20 @@ fn handle_client(
         if update_state.pending_update.is_some() {
             service_pending_update(&mut stream, store, &mut update_state, shutdown)?;
         }
+        // Apple RFB 3.889 viewers arm server-push updates instead of
+        // keeping a request pending; feed the machinery with the armed one.
+        update_state.arm_push_if_due();
 
-        let Some(message_type) = read_message_type(&mut stream, shutdown, clipboard_rx)? else {
+        let Some(message_type) = read_message_type(
+            &mut stream,
+            shutdown,
+            clipboard_rx,
+            apple_key.is_some() && config.clipboard_enabled,
+            apple_pasteboard_started,
+            apple_misc_status_supported,
+            &mut latest_local_clipboard,
+        )?
+        else {
             // A healthy viewer always keeps an incremental request pending,
             // so "no messages and nothing pending" means the client has
             // stopped using the session or is gone.
@@ -445,7 +473,12 @@ fn handle_client(
                         "RFB keysym {keysym:#x} exceeds the portal keysym range"
                     )));
                 }
-                if let Some(held_input) = &mut held_input {
+                if observe_only {
+                    if !keyboard_input_warned {
+                        crate::log_debug!("rfb: session is observing; keyboard event ignored");
+                        keyboard_input_warned = true;
+                    }
+                } else if let Some(held_input) = &mut held_input {
                     held_input.key(keysym, down)?;
                 } else if !keyboard_input_warned {
                     crate::log_debug!("rfb: keyboard input is disabled; event ignored");
@@ -461,13 +494,25 @@ fn handle_client(
                 let buttons = event[0];
                 let x = u16::from_be_bytes([event[1], event[2]]);
                 let y = u16::from_be_bytes([event[3], event[4]]);
+                // Apple's viewer sends the 3.889 positional button mask on
+                // every pointer message, plain ones included.
+                let buttons = if apple_key.is_some() {
+                    map_apple_pointer_mask(buttons)
+                } else {
+                    buttons
+                };
                 if buttons != received_button_mask {
                     crate::log_debug!(
                         "rfb: received pointer button mask {received_button_mask:#04x} -> {buttons:#04x}"
                     );
                     received_button_mask = buttons;
                 }
-                if let Some(held_input) = &mut held_input {
+                if observe_only {
+                    if !pointer_input_warned {
+                        crate::log_debug!("rfb: session is observing; pointer event ignored");
+                        pointer_input_warned = true;
+                    }
+                } else if let Some(held_input) = &mut held_input {
                     held_input.pointer(x, y, buttons)?;
                 } else if !pointer_input_warned {
                     crate::log_debug!("rfb: pointer input is disabled; event ignored");
@@ -498,10 +543,275 @@ fn handle_client(
                     let mut text = vec![0u8; length as usize];
                     read_exact_interruptible(&mut message, &mut text, shutdown)?;
                     crate::log_info!("rfb: received ClientCutText ({} bytes)", text.len());
+                    let text = crate::input::latin1_to_utf8(&text);
                     send_event(clipboard_tx, text, shutdown)?;
                 } else {
                     discard_exact(&mut message, length as usize, shutdown)?;
                 }
+            }
+            0x0b if apple_key.is_some() => {
+                let mut body = [0u8; 7];
+                read_exact_interruptible(&mut message, &mut body, shutdown)?;
+                if body[0] & !1 != 0 || body[1..3] != [0, 0] {
+                    return Err(invalid_data("invalid Apple pasteboard fetch flags"));
+                }
+                if apple_pasteboard_started && config.clipboard_enabled {
+                    crate::log_debug!("rfb: received Apple pasteboard fetch");
+                    apple_clipboard_session_id.copy_from_slice(&body[3..7]);
+                    if let Some(text) = &latest_local_clipboard {
+                        let response = if body[0] & 1 != 0 {
+                            apple_clipboard::encode_promises(apple_clipboard_session_id)?
+                        } else {
+                            apple_clipboard::encode(text, apple_clipboard_session_id)?
+                        };
+                        write_all_interruptible(&mut stream, &response, shutdown)?;
+                    }
+                }
+            }
+            0x14 if apple_key.is_some() => {
+                // MiscStatus(version 1, command 3) asks us to fulfill the
+                // flavor promised in response to a promises-only Fetch.
+                let mut body = [0u8; 7];
+                read_exact_interruptible(&mut message, &mut body, shutdown)?;
+                if body[0] != 0
+                    || u16::from_be_bytes([body[1], body[2]]) != 4
+                    || body[3..5] != [0, 1]
+                {
+                    return Err(invalid_data("invalid Apple MiscStatus header"));
+                }
+                let command = u16::from_be_bytes([body[5], body[6]]);
+                if command == 3 && apple_pasteboard_started && config.clipboard_enabled {
+                    if let Some(text) = &latest_local_clipboard {
+                        let response = apple_clipboard::encode(text, apple_clipboard_session_id)?;
+                        write_all_interruptible(&mut stream, &response, shutdown)?;
+                    }
+                }
+            }
+            0x1f if apple_key.is_some() => {
+                // Apple pasteboard archive: flags/pad, session id, inflated
+                // size, compressed size, then bounded zlib data.
+                let mut header = [0u8; 15];
+                read_exact_interruptible(&mut message, &mut header, shutdown)?;
+                if header[0] != 0 || header[1] & !1 != 0 || header[2] != 0 {
+                    return Err(invalid_data("invalid Apple clipboard archive flags"));
+                }
+                let uncompressed =
+                    u32::from_be_bytes(header[7..11].try_into().map_err(|_| {
+                        invalid_data("invalid Apple clipboard uncompressed length")
+                    })?);
+                let compressed_len = u32::from_be_bytes(
+                    header[11..15]
+                        .try_into()
+                        .map_err(|_| invalid_data("invalid Apple clipboard compressed length"))?,
+                ) as usize;
+                if compressed_len > apple_clipboard::MAX_ARCHIVE_BYTES {
+                    return Err(invalid_data(
+                        "Apple clipboard compressed archive exceeds limit",
+                    ));
+                }
+                let mut compressed = vec![0u8; compressed_len];
+                read_exact_interruptible(&mut message, &mut compressed, shutdown)?;
+                if config.clipboard_enabled && apple_pasteboard_started {
+                    if !cut_text.admit(uncompressed as usize) {
+                        cut_text.drop_message();
+                        continue;
+                    }
+                    let decoded = apple_clipboard::decode(uncompressed, &compressed)?;
+                    if header[1] & 0x01 != 0 {
+                        // Ask once for the promised flavors' contents. Apple's
+                        // MiscStatus command 3 is the request for promised data;
+                        // a Fetch here makes Screen Sharing close the session.
+                        if !apple_promise_retry_sent {
+                            send_apple_clipboard_request(&mut stream, shutdown)?;
+                            apple_promise_retry_sent = true;
+                            crate::log_debug!(
+                                "rfb: requested data for promised Apple clipboard flavors"
+                            );
+                        } else {
+                            crate::log_debug!("rfb: ignoring repeated Apple clipboard promise");
+                        }
+                        continue;
+                    }
+                    apple_promise_retry_sent = false;
+                    if let Some(text) = decoded {
+                        let clipboard_tx = remote_clipboard_tx.ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "clipboard handler unavailable",
+                            )
+                        })?;
+                        crate::log_info!(
+                            "rfb: received Apple clipboard text ({} bytes)",
+                            text.len()
+                        );
+                        send_event(clipboard_tx, text, shutdown)?;
+                    }
+                }
+            }
+            // Apple RFB 3.889 client messages (cleartext session).
+            APPLE_MSG_AUTO_FB_UPDATE => {
+                // type, pad, u16 version, u32 interval in microseconds, and
+                // the armed rectangle.
+                let mut body = [0u8; 15];
+                read_exact_interruptible(&mut message, &mut body, shutdown)?;
+                let version = u16::from_be_bytes([body[1], body[2]]);
+                if version != 1 {
+                    return Err(invalid_data(format!(
+                        "unsupported Apple AutoFrameBufferUpdate version {version}"
+                    )));
+                }
+                let interval_us = u32::from_be_bytes([body[3], body[4], body[5], body[6]]);
+                let x = u16::from_be_bytes([body[7], body[8]]);
+                let y = u16::from_be_bytes([body[9], body[10]]);
+                let rect_width = u16::from_be_bytes([body[11], body[12]]);
+                let rect_height = u16::from_be_bytes([body[13], body[14]]);
+                let (width, height) = update_state.session_size;
+                validate_rectangle(x, y, rect_width, rect_height, width, height)?;
+                let rect = DamageRect {
+                    x: u32::from(x),
+                    y: u32::from(y),
+                    width: u32::from(rect_width),
+                    height: u32::from(rect_height),
+                };
+                if interval_us == u32::MAX {
+                    // An all-ones interval means the session is paused.
+                    update_state.disarm_push();
+                    crate::log_debug!("rfb: Apple update pushes paused");
+                } else {
+                    update_state.arm_push(Duration::from_micros(u64::from(interval_us)), rect);
+                    crate::log_debug!(
+                        "rfb: Apple update pushes armed (interval {interval_us}us, {rect:?})"
+                    );
+                }
+            }
+            APPLE_MSG_SET_MODE => {
+                // type, pad, u16 mode: 0 observe, 1 control, 2 control with
+                // the remote machine's own keyboard and mouse inhibited (a
+                // distinction this server has no use for).
+                let mut body = [0u8; 3];
+                read_exact_interruptible(&mut message, &mut body, shutdown)?;
+                let mode = u16::from_be_bytes([body[1], body[2]]);
+                if mode > 2 {
+                    return Err(invalid_data(format!("invalid Apple session mode {mode}")));
+                }
+                observe_only = mode == 0;
+                crate::log_debug!(
+                    "rfb: Apple session mode {mode} ({})",
+                    if observe_only { "observe" } else { "control" }
+                );
+            }
+            APPLE_MSG_VIEWER_INFO => {
+                // 66 bytes of numbers: a pad byte, the viewer's class, id
+                // and version numbers, and a 32-byte capability bitmap. None
+                // of it changes how this server behaves.
+                let mut body = [0u8; 65];
+                read_exact_interruptible(&mut message, &mut body, shutdown)?;
+                // ViewerInfo is pad + u16 payload length + 62-byte payload.
+                if u16::from_be_bytes([body[1], body[2]]) != 62 {
+                    return Err(invalid_data("invalid Apple ViewerInfo length"));
+                }
+                let capabilities = &body[33..65];
+                let misc_status_supported =
+                    capabilities.get(2).is_some_and(|byte| byte & 0x08 != 0);
+                apple_misc_status_supported = misc_status_supported;
+                crate::log_debug!("rfb: received Apple ViewerInfo");
+            }
+            APPLE_MSG_AUTO_PASTEBOARD => {
+                let mut body = [0u8; 7];
+                read_exact_interruptible(&mut message, &mut body, shutdown)?;
+                if body[0] != 0 || body[3..] != [0, 0, 0, 0] {
+                    return Err(invalid_data("invalid Apple AutoPasteboard padding"));
+                }
+                let command = u16::from_be_bytes([body[1], body[2]]);
+                match command {
+                    1 => {
+                        apple_pasteboard_started = config.clipboard_enabled;
+                        if let Some(text) = &latest_local_clipboard
+                            && apple_pasteboard_started
+                        {
+                            if apple_misc_status_supported {
+                                send_apple_clipboard_changed(&mut stream, shutdown)?;
+                            } else {
+                                let utf8 = crate::input::latin1_to_utf8(text);
+                                let update = apple_clipboard::encode(&utf8, [0; 4])?;
+                                write_all_interruptible(&mut stream, &update, shutdown)?;
+                            }
+                        }
+                    }
+                    2 => apple_pasteboard_started = false,
+                    _ => return Err(invalid_data("invalid Apple AutoPasteboard command")),
+                }
+            }
+            APPLE_MSG_ENCRYPTED_INPUT => {
+                // type, flags byte, and one AES-128-ECB block under the Apple
+                // DH login key. Byte 0 of the block is 0xff for a key event
+                // and byte 10 is 0xff for a pointer event; any other marker
+                // means the block did not decrypt as expected.
+                let mut body = [0u8; 17];
+                read_exact_interruptible(&mut message, &mut body, shutdown)?;
+                let mut block = [0u8; 16];
+                block.copy_from_slice(&body[1..]);
+                let key = apple_key
+                    .as_ref()
+                    .ok_or_else(|| invalid_data("Apple encrypted input without a session key"))?;
+                key.decrypt_block(&mut block)?;
+                match (block[0], block[10]) {
+                    (0xff, 0x00) => {
+                        let down = block[1] != 0;
+                        let keysym = u32::from_be_bytes([block[2], block[3], block[4], block[5]]);
+                        if keysym > i32::MAX as u32 {
+                            return Err(invalid_data(format!(
+                                "Apple keysym {keysym:#x} exceeds the portal keysym range"
+                            )));
+                        }
+                        if observe_only {
+                            if !keyboard_input_warned {
+                                crate::log_debug!(
+                                    "rfb: session is observing; keyboard event ignored"
+                                );
+                                keyboard_input_warned = true;
+                            }
+                        } else if let Some(held_input) = &mut held_input {
+                            held_input.key(keysym, down)?;
+                        } else if !keyboard_input_warned {
+                            crate::log_debug!("rfb: keyboard input is disabled; event ignored");
+                            keyboard_input_warned = true;
+                        }
+                    }
+                    (0x00, 0xff) => {
+                        let buttons = map_apple_pointer_mask(block[11]);
+                        let x = u16::from_be_bytes([block[12], block[13]]);
+                        let y = u16::from_be_bytes([block[14], block[15]]);
+                        if observe_only {
+                            if !pointer_input_warned {
+                                crate::log_debug!(
+                                    "rfb: session is observing; pointer event ignored"
+                                );
+                                pointer_input_warned = true;
+                            }
+                        } else if let Some(held_input) = &mut held_input {
+                            held_input.pointer(x, y, buttons)?;
+                        } else if !pointer_input_warned {
+                            crate::log_debug!("rfb: pointer input is disabled; event ignored");
+                            pointer_input_warned = true;
+                        }
+                    }
+                    _ => {
+                        return Err(invalid_data(
+                            "Apple encrypted input block has invalid markers",
+                        ));
+                    }
+                }
+            }
+            0x12 => {
+                // SetEncryption belongs to Apple's encrypted record layer,
+                // which is not implemented. The viewer only asks for it with
+                // its encryptionLevel preference at 2; the default keeps the
+                // session clear.
+                return Err(invalid_data(
+                    "client requested Apple's encrypted record layer \
+                     (SetEncryption), which is not supported",
+                ));
             }
             other => {
                 return Err(invalid_data(format!(
@@ -512,23 +822,94 @@ fn handle_client(
     }
 }
 
+/// Apple RFB 3.889 client message: arm or pause server-push updates.
+const APPLE_MSG_AUTO_FB_UPDATE: u8 = 0x09;
+
+/// Apple RFB 3.889 client message: observe or control the session.
+const APPLE_MSG_SET_MODE: u8 = 0x0a;
+
+/// Apple RFB 3.889 client message: the viewer's identity and capabilities.
+const APPLE_MSG_VIEWER_INFO: u8 = 0x21;
+
+/// Apple RFB 3.889 client message: pasteboard sync on/off (8 bytes).
+const APPLE_MSG_AUTO_PASTEBOARD: u8 = 0x15;
+
+/// Apple RFB 3.889 client message: an AES-encrypted key or pointer event.
+const APPLE_MSG_ENCRYPTED_INPUT: u8 = 0x10;
+
 fn write_server_init(
     stream: &mut (impl Read + Write),
     width: u16,
     height: u16,
     name: &str,
+    extended: bool,
+    input_enabled: bool,
+    clipboard_enabled: bool,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
     write_all_interruptible(stream, &width.to_be_bytes(), shutdown)?;
     write_all_interruptible(stream, &height.to_be_bytes(), shutdown)?;
     write_all_interruptible(stream, &server_pixel_format(), shutdown)?;
 
-    let name_bytes = name.as_bytes();
-    let name_len = u32::try_from(name_bytes.len())
+    let mut payload = Vec::with_capacity(name.len() + 22);
+    if extended {
+        // Apple RFB 3.889's extended ServerInit: the "name" is 22 bytes of
+        // structure before the UTF-8 name — a zero u16, a u32 of server
+        // flags, and a 16-byte bitmap of the client message types this
+        // server accepts. Only the messages implemented here are listed:
+        // the viewer falls back to plain RFB for anything else.
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        let flags = 0x10u32
+            | if input_enabled {
+                0x02 // the user holds the control privilege
+            } else {
+                0x01 // observe only; control is refused
+            };
+        payload.extend_from_slice(&flags.to_be_bytes());
+        payload.extend_from_slice(&apple_client_message_bitmap(clipboard_enabled));
+    }
+    payload.extend_from_slice(name.as_bytes());
+    let name_len = u32::try_from(payload.len())
         .map_err(|_| invalid_data("server name is too long for RFB"))?;
     write_all_interruptible(stream, &name_len.to_be_bytes(), shutdown)?;
-    write_all_interruptible(stream, name_bytes, shutdown)?;
+    write_all_interruptible(stream, &payload, shutdown)?;
     Ok(())
+}
+
+/// Apple's revision numbers the pointer mask's buttons positionally, as
+/// macOS button numbers: bit 1 is right and bit 2 is middle — the reverse of
+/// the RFB convention every other server follows. Swap the two bits so the
+/// rest of the pipeline sees standard RFB buttons; the wheel bits are
+/// untouched.
+fn map_apple_pointer_mask(mask: u8) -> u8 {
+    let right = mask & 0x02 != 0;
+    let middle = mask & 0x04 != 0;
+    (mask & !0x06) | if right { 0x04 } else { 0 } | if middle { 0x02 } else { 0 }
+}
+
+/// Bitmap of the Apple RFB 3.889 client message types this server accepts:
+/// type `t` is bit `7 - t % 8` of byte `t / 8`. Message types left out are
+/// never sent by the viewer — notably `SetEncryption` (0x12), so the session
+/// stays in cleartext, and the scroll/gesture message (0x17), so input
+/// arrives as plain RFB events.
+fn apple_client_message_bitmap(clipboard_enabled: bool) -> [u8; 16] {
+    let mut bitmap = [0u8; 16];
+    let mut message_types = vec![
+        APPLE_MSG_AUTO_FB_UPDATE,
+        APPLE_MSG_SET_MODE,
+        APPLE_MSG_VIEWER_INFO,
+        APPLE_MSG_ENCRYPTED_INPUT,
+    ];
+    if clipboard_enabled {
+        message_types.extend([0x0b, APPLE_MSG_AUTO_PASTEBOARD, 0x1f]);
+    }
+    for message_type in message_types {
+        let index = usize::from(message_type / 8);
+        if let Some(byte) = bitmap.get_mut(index) {
+            *byte |= 0x80 >> (message_type % 8);
+        }
+    }
+    bitmap
 }
 
 /// Perform the security negotiation for `config` and return the session
@@ -538,8 +919,9 @@ fn negotiate_authentication(
     version: RfbVersion,
     config: &RfbConfig,
     shutdown: &AtomicBool,
-) -> io::Result<ClientStream> {
-    Ok(match config.authentication.as_deref() {
+) -> io::Result<(ClientStream, Option<AppleSessionKey>)> {
+    let mut apple_key = None;
+    let stream = Ok(match config.authentication.as_deref() {
         Some(AuthenticationConfig::VeNCrypt {
             tls,
             username,
@@ -561,7 +943,12 @@ fn negotiate_authentication(
             if version != RfbVersion::Apple3_889 {
                 return Err(invalid_data("Apple DH authentication requires RFB 3.889"));
             }
-            negotiate_apple_dh(&mut tcp_stream, username, password, shutdown)?;
+            apple_key = Some(negotiate_apple_dh(
+                &mut tcp_stream,
+                username,
+                password,
+                shutdown,
+            )?);
             ClientStream::Plain(tcp_stream)
         }
         None => {
@@ -595,7 +982,8 @@ fn negotiate_authentication(
             }
             ClientStream::Plain(tcp_stream)
         }
-    })
+    });
+    stream.map(|stream| (stream, apple_key))
 }
 
 /// Reject a connection with a protocol-level failure reason instead of
@@ -837,11 +1225,30 @@ fn read_message_type(
     stream: &mut (impl Read + Write),
     shutdown: &AtomicBool,
     clipboard_rx: &mut tokio::sync::broadcast::Receiver<Vec<u8>>,
+    apple_session: bool,
+    apple_pasteboard_started: bool,
+    apple_misc_status_supported: bool,
+    latest_local_clipboard: &mut Option<Vec<u8>>,
 ) -> io::Result<Option<u8>> {
     loop {
         loop {
             match clipboard_rx.try_recv() {
-                Ok(text) => send_server_cut_text(stream, &text, shutdown)?,
+                Ok(text) => {
+                    if apple_session {
+                        *latest_local_clipboard = Some(text);
+                        if apple_pasteboard_started {
+                            if apple_misc_status_supported {
+                                send_apple_clipboard_changed(stream, shutdown)?;
+                            } else if let Some(text) = latest_local_clipboard.as_deref() {
+                                let message = apple_clipboard::encode(text, [0; 4])?;
+                                write_all_interruptible(stream, &message, shutdown)?;
+                            }
+                        }
+                    } else {
+                        let latin1 = crate::input::utf8_to_latin1(&text);
+                        send_server_cut_text(stream, &latin1, shutdown)?;
+                    }
+                }
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
                 // A slow client may miss intermediate clipboard values, but it
@@ -872,6 +1279,22 @@ fn read_message_type(
             Err(error) => return Err(error),
         }
     }
+}
+
+fn send_apple_clipboard_changed(
+    stream: &mut (impl Read + Write),
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    // MiscStatus(version 1, command 2): the local pasteboard changed.
+    write_all_interruptible(stream, &[0x14, 0, 0, 4, 0, 1, 0, 2], shutdown)
+}
+
+fn send_apple_clipboard_request(
+    stream: &mut (impl Read + Write),
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    // MiscStatus(version 1, command 3): request the data for promised flavors.
+    write_all_interruptible(stream, &[0x14, 0, 0, 4, 0, 1, 0, 3], shutdown)
 }
 
 fn send_server_cut_text(
@@ -2797,5 +3220,445 @@ mod tests {
                 pressed: false
             })
         );
+    }
+
+    /// Start a server session with Apple DH authentication and return the
+    /// listener address, the server thread, the frame store it serves, and
+    /// the input events it forwards.
+    fn spawn_apple_server(
+        width: u32,
+        height: u32,
+        input_enabled: bool,
+    ) -> (
+        std::net::SocketAddr,
+        thread::JoinHandle<()>,
+        Arc<FrameStore>,
+        tokio::sync::mpsc::Receiver<ClientEvent>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+        tokio::sync::broadcast::Sender<Vec<u8>>,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let store = Arc::new(FrameStore::new());
+        store.publish(Arc::new(
+            Frame::new(width, height, vec![0x40; (width * height * 4) as usize]).unwrap(),
+        ));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel(16);
+        let (remote_clipboard_tx, remote_clipboard_rx) = tokio::sync::mpsc::channel(16);
+        let (server_clipboard_tx, _) = tokio::sync::broadcast::channel(4);
+        let client_clipboard_tx = server_clipboard_tx.clone();
+        let server_store = Arc::clone(&store);
+        let server_shutdown = Arc::clone(&shutdown);
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            configure_stream(&stream).unwrap();
+            let mut clipboard_rx = client_clipboard_tx.subscribe();
+            let result = handle_client(
+                stream,
+                &server_store,
+                &RfbConfig {
+                    width: width as u16,
+                    height: height as u16,
+                    name: "test".to_string(),
+                    input_enabled,
+                    cursor_enabled: false,
+                    clipboard_enabled: true,
+                    max_clients: 4,
+                    encodings: None,
+                    client_timeout: Duration::ZERO,
+                    handshake_timeout: Duration::from_secs(60),
+                    compression_level: 1,
+                    authentication: Some(Arc::new(AuthenticationConfig::AppleDh {
+                        username: b"rvnc".to_vec(),
+                        password: b"secret".to_vec(),
+                    })),
+                },
+                &server_shutdown,
+                Some(&input_tx),
+                Some(&remote_clipboard_tx),
+                &mut clipboard_rx,
+                None,
+                &AuthLimiter::new(),
+            );
+            if let Err(error) = result {
+                eprintln!("SERVER SIDE ERROR: {error:?}");
+            }
+        });
+        (
+            address,
+            server,
+            store,
+            input_rx,
+            remote_clipboard_rx,
+            server_clipboard_tx,
+        )
+    }
+
+    /// Run the Apple RFB 3.889 client side of a session up to and including
+    /// the viewer's cleartext prelude: type-30 DH login, ClientInit `0xc1`
+    /// with the extended ServerInit request, then SetMode, ViewerInfo and
+    /// AutoPasteboard. Returns the live connection and the session key the
+    /// login produced (the one Apple's encrypted input blocks are under).
+    fn drive_apple_prelude(
+        address: std::net::SocketAddr,
+        input_enabled: bool,
+    ) -> (TcpStream, [u8; 16]) {
+        use aes::Aes128;
+        use aes::cipher::{BlockCipherEncrypt, KeyInit as AesKeyInit};
+        use crypto_bigint::{BoxedUint, Odd, Resize};
+        use md5::{Digest, Md5};
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+
+        let mut version = [0u8; 12];
+        client.read_exact(&mut version).unwrap();
+        assert_eq!(&version, b"RFB 003.889\n");
+        client.write_all(b"RFB 003.889\n").unwrap();
+
+        let mut security_types = [0u8; 2];
+        client.read_exact(&mut security_types).unwrap();
+        assert_eq!(security_types, [1, 30]);
+        client.write_all(&[30]).unwrap();
+
+        let mut hello = [0u8; 4];
+        client.read_exact(&mut hello).unwrap();
+        assert_eq!(&hello[..2], &2u16.to_be_bytes(), "DH generator is 2");
+        let key_size = u16::from_be_bytes([hello[2], hello[3]]) as usize;
+        assert_eq!(key_size, 256);
+        let mut prime_bytes = vec![0u8; key_size];
+        client.read_exact(&mut prime_bytes).unwrap();
+        let mut server_public_bytes = vec![0u8; key_size];
+        client.read_exact(&mut server_public_bytes).unwrap();
+
+        let prime = BoxedUint::from_be_slice(&prime_bytes, 2048).unwrap();
+        let odd_prime = Odd::new(prime).into_option().unwrap();
+        let private = BoxedUint::from(0x0123_4567_89ab_cdefu64).resize(2048);
+        let generator = BoxedUint::from(2u8).resize(2048);
+        let client_public = generator.pow_mod(&private, &odd_prime).to_be_bytes();
+        let server_public = BoxedUint::from_be_slice(&server_public_bytes, 2048).unwrap();
+        let shared = server_public.pow_mod(&private, &odd_prime).to_be_bytes();
+
+        let mut shared_256 = [0u8; 256];
+        shared_256[256 - shared.len()..].copy_from_slice(&shared);
+        let key = Md5::digest(shared_256);
+        let cipher = Aes128::new_from_slice(&key).unwrap();
+        let mut credentials = [0u8; 128];
+        credentials[..4].copy_from_slice(b"rvnc");
+        credentials[64..70].copy_from_slice(b"secret");
+        for block in credentials.chunks_exact_mut(16) {
+            let mut aes_block = aes::Block::default();
+            aes_block.copy_from_slice(block);
+            cipher.encrypt_block(&mut aes_block);
+            block.copy_from_slice(&aes_block);
+        }
+        client.write_all(&credentials).unwrap();
+        client.write_all(&client_public).unwrap();
+
+        let mut result = [0u8; 4];
+        client.read_exact(&mut result).unwrap();
+        assert_eq!(result, [0, 0, 0, 0], "Apple DH authentication must succeed");
+
+        // ClientInit as Screen Sharing.app sends it: shared, session-select
+        // and extended-ServerInit bits.
+        client.write_all(&[0xc1]).unwrap();
+        let mut server_init = [0u8; 24];
+        client.read_exact(&mut server_init).unwrap();
+        let name_len = u32::from_be_bytes(server_init[20..24].try_into().unwrap()) as usize;
+        assert_eq!(name_len, 22 + 4, "the name carries 22 bytes of structure");
+        let mut payload = vec![0u8; name_len];
+        client.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload[0..2], &[0, 0], "structure starts with a zero u16");
+        let flags = u32::from_be_bytes(payload[2..6].try_into().unwrap());
+        let expected_flags = 0x10u32 | if input_enabled { 0x02 } else { 0x01 };
+        assert_eq!(
+            flags, expected_flags,
+            "extended flag set, session state matches input_enabled"
+        );
+        let bitmap = &payload[6..22];
+        assert_eq!(
+            bitmap[1], 0x70,
+            "SetMode, AutoFrameBufferUpdate, and Apple fetch accepted"
+        );
+        assert_eq!(
+            bitmap[2], 0x84,
+            "EncryptedInputEvent and Apple clipboard messages accepted"
+        );
+        assert_eq!(bitmap[3], 0x01, "Apple pasteboard archive accepted");
+        assert_eq!(bitmap[2] & 0x20, 0, "SetEncryption is not accepted");
+        assert_eq!(bitmap[4], 0x40, "ViewerInfo accepted");
+        assert_eq!(&payload[22..], b"test");
+
+        // The viewer's cleartext prelude.
+        client.write_all(&[0x0a, 0x00, 0x00, 0x01]).unwrap(); // SetMode(control)
+        let mut viewer_info = vec![0x21u8, 0x00, 0x00, 0x3e];
+        viewer_info.extend_from_slice(&[0u8; 62]);
+        viewer_info[36] = 0x08; // client handles MiscStatus (capability bit 20)
+        client.write_all(&viewer_info).unwrap();
+        client
+            .write_all(&[0x15, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00])
+            .unwrap(); // AutoPasteboard(start)
+        (client, key.into())
+    }
+
+    /// Apple viewers arm server-push updates instead of keeping a request
+    /// pending; the server must push the framed changes without being asked.
+    #[test]
+    fn apple_dh_session_serves_pushed_updates() {
+        let width = 64u32;
+        let height = 32u32;
+        let (address, server, store, _input_rx, _clipboard_rx, _clipboard_tx) =
+            spawn_apple_server(width, height, false);
+        let (mut client, _key) = drive_apple_prelude(address, false);
+
+        let arm = |interval: u32| {
+            // type, pad, u16 version, u32 interval, armed rectangle.
+            let mut message = vec![0x09u8, 0x00, 0x00, 0x01];
+            message.extend_from_slice(&interval.to_be_bytes());
+            message.extend_from_slice(&0u16.to_be_bytes());
+            message.extend_from_slice(&0u16.to_be_bytes());
+            message.extend_from_slice(&(width as u16).to_be_bytes());
+            message.extend_from_slice(&(height as u16).to_be_bytes());
+            message
+        };
+        client.write_all(&arm(0)).unwrap();
+
+        // The first pushed update carries the whole framebuffer.
+        let mut header = [0u8; 4];
+        client.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0, "expected a FramebufferUpdate");
+        assert!(u16::from_be_bytes([header[2], header[3]]) >= 1);
+        let mut rect = [0u8; 12];
+        client.read_exact(&mut rect).unwrap();
+        assert_eq!(
+            i32::from_be_bytes(rect[8..12].try_into().unwrap()),
+            0,
+            "raw"
+        );
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        client.read_exact(&mut data).unwrap();
+        assert_eq!(data, vec![0x40; data.len()], "frame content");
+
+        // A frame change is pushed without any client request.
+        let mut changed = vec![0x40; (width * height * 4) as usize];
+        changed[0] = 0x41;
+        store.publish(Arc::new(Frame::new(width, height, changed).unwrap()));
+        client.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0);
+        assert!(u16::from_be_bytes([header[2], header[3]]) >= 1);
+
+        // The all-ones interval pauses the pushes.
+        client.write_all(&arm(u32::MAX)).unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    /// An armed rectangle outside the framebuffer is untrusted input and
+    /// must end the session rather than be encoded.
+    #[test]
+    fn apple_update_arming_rejects_invalid_rectangles() {
+        let (address, server, _store, _input_rx, _clipboard_rx, _clipboard_tx) =
+            spawn_apple_server(64, 32, false);
+        let (mut client, _key) = drive_apple_prelude(address, false);
+
+        // Zero width and then an out-of-bounds rectangle.
+        for (w, h) in [(0u16, 32u16), (65, 32)] {
+            let mut message = vec![0x09u8, 0x00, 0x00, 0x01];
+            message.extend_from_slice(&0u32.to_be_bytes());
+            message.extend_from_slice(&0u16.to_be_bytes());
+            message.extend_from_slice(&0u16.to_be_bytes());
+            message.extend_from_slice(&w.to_be_bytes());
+            message.extend_from_slice(&h.to_be_bytes());
+            client.write_all(&message).unwrap();
+            let mut probe = [0u8; 1];
+            match client.read(&mut probe) {
+                Ok(0) => break,
+                Ok(_) => panic!("server kept the session open after rectangle {w}x{h}"),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    break;
+                }
+                Err(error) => panic!("unexpected read result after rectangle {w}x{h}: {error}"),
+            }
+        }
+        drop(client);
+        server.join().unwrap();
+    }
+
+    /// SetEncryption belongs to Apple's encrypted record layer, which this
+    /// server does not implement; it must be refused, not misparsed.
+    #[test]
+    fn apple_encrypted_record_layer_is_refused_cleanly() {
+        let (address, server, _store, _input_rx, _clipboard_rx, _clipboard_tx) =
+            spawn_apple_server(64, 32, false);
+        let (mut client, _key) = drive_apple_prelude(address, false);
+
+        client
+            .write_all(&[0x12, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 1])
+            .unwrap();
+        let mut probe = [0u8; 1];
+        match client.read(&mut probe) {
+            Ok(0) => {}
+            Ok(_) => panic!("the session continued without the record layer"),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(error) => panic!("unexpected read result: {error}"),
+        }
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn apple_pasteboard_archives_flow_in_both_directions() {
+        let (address, server, _store, _input_rx, mut remote_rx, local_tx) =
+            spawn_apple_server(64, 32, false);
+        let (mut client, _key) = drive_apple_prelude(address, false);
+
+        // Local desktop clipboard changes are sent using Apple's archive
+        // notification, not standard RFB ServerCutText.
+        local_tx.send("хост текст".as_bytes().to_vec()).unwrap();
+        let mut status = [0u8; 8];
+        client.read_exact(&mut status).unwrap();
+        assert_eq!(status, [0x14, 0, 0, 4, 0, 1, 0, 2]);
+
+        // A promises-only fetch receives flavor metadata first.
+        client.write_all(&[0x0b, 1, 0, 0, 0, 0, 0, 7]).unwrap();
+        let mut response_header = [0u8; 16];
+        client.read_exact(&mut response_header).unwrap();
+        assert_eq!(response_header[0], 0x1f);
+        assert_eq!(response_header[2], 1);
+        assert_eq!(&response_header[4..8], &[0, 0, 0, 7]);
+        let response_size = u32::from_be_bytes(response_header[8..12].try_into().unwrap());
+        let response_compressed =
+            u32::from_be_bytes(response_header[12..16].try_into().unwrap()) as usize;
+        let mut response_data = vec![0u8; response_compressed];
+        client.read_exact(&mut response_data).unwrap();
+        assert_eq!(
+            apple_clipboard::decode(response_size, &response_data).unwrap(),
+            None
+        );
+
+        // MiscStatus(3) fulfills that promised text flavor.
+        client.write_all(&[0x14, 0, 0, 4, 0, 1, 0, 3]).unwrap();
+        client.read_exact(&mut response_header).unwrap();
+        assert_eq!(response_header[0], 0x1f);
+        assert_eq!(response_header[2], 0);
+        assert_eq!(&response_header[4..8], &[0, 0, 0, 7]);
+        let response_size = u32::from_be_bytes(response_header[8..12].try_into().unwrap());
+        let response_compressed =
+            u32::from_be_bytes(response_header[12..16].try_into().unwrap()) as usize;
+        response_data = vec![0u8; response_compressed];
+        client.read_exact(&mut response_data).unwrap();
+        assert_eq!(
+            apple_clipboard::decode(response_size, &response_data).unwrap(),
+            Some("хост текст".as_bytes().to_vec())
+        );
+
+        // A promise announces deferred data but carries no zlib archive.
+        // It must not be inflated or disconnect the RFB session.
+        client
+            .write_all(&[0x1f, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut promise_request = [0u8; 8];
+        client.read_exact(&mut promise_request).unwrap();
+        assert_eq!(promise_request, [0x14, 0, 0, 4, 0, 1, 0, 3]);
+
+        // Then send the Mac viewer's resolved Apple archive.
+        let incoming = apple_clipboard::encode("клиент текст".as_bytes(), [0; 4]).unwrap();
+        client.write_all(&incoming).unwrap();
+        assert_eq!(
+            remote_rx.blocking_recv(),
+            Some("клиент текст".as_bytes().to_vec())
+        );
+
+        drop(client);
+        server.join().unwrap();
+    }
+
+    /// Apple's viewer sends input as `EncryptedInputEvent` blocks under the
+    /// session key. They must reach the input pipeline, with the 3.889
+    /// positional button mask mapped back to the RFB convention, and a block
+    /// whose markers say nothing must end the session rather than be
+    /// misread.
+    #[test]
+    fn apple_encrypted_input_reaches_the_session() {
+        use aes::Aes128;
+        use aes::cipher::{BlockCipherEncrypt, KeyInit as AesKeyInit};
+
+        let (address, server, _store, mut input_rx, _clipboard_rx, _clipboard_tx) =
+            spawn_apple_server(64, 32, true);
+        let (mut client, key) = drive_apple_prelude(address, true);
+        let cipher = Aes128::new_from_slice(&key).unwrap();
+        let send_event = |client: &mut TcpStream, mut block: [u8; 16]| {
+            let mut aes_block = aes::Block::default();
+            aes_block.copy_from_slice(&block);
+            cipher.encrypt_block(&mut aes_block);
+            block.copy_from_slice(&aes_block);
+            let mut message = vec![0x10u8, 0x00];
+            message.extend_from_slice(&block);
+            client.write_all(&message).unwrap();
+        };
+
+        // Key block: 0xff marker, down flag, keysym.
+        let mut key_block = [0u8; 16];
+        key_block[0] = 0xff;
+        key_block[1] = 1;
+        key_block[2..6].copy_from_slice(&0x61u32.to_be_bytes());
+        send_event(&mut client, key_block);
+
+        // Pointer block: 0xff marker at byte 10, the 3.889 positional button
+        // mask (bit 1 is right there), and the coordinates.
+        let mut pointer_block = [0u8; 16];
+        pointer_block[10] = 0xff;
+        pointer_block[11] = 0x02;
+        pointer_block[12..14].copy_from_slice(&12u16.to_be_bytes());
+        pointer_block[14..16].copy_from_slice(&34u16.to_be_bytes());
+        send_event(&mut client, pointer_block);
+
+        assert_eq!(
+            input_rx.blocking_recv(),
+            Some(ClientEvent::Key {
+                keysym: 0x61,
+                pressed: true
+            })
+        );
+        assert_eq!(
+            input_rx.blocking_recv(),
+            Some(ClientEvent::Pointer {
+                x: 12,
+                y: 34,
+                buttons: 0x04
+            })
+        );
+
+        // A block with neither marker is a decryption error: the session
+        // must close instead of guessing.
+        let mut bad_block = [0u8; 16];
+        bad_block[0] = 0x55;
+        bad_block[10] = 0x55;
+        send_event(&mut client, bad_block);
+        let mut probe = [0u8; 1];
+        match client.read(&mut probe) {
+            Ok(0) => {}
+            Ok(_) => panic!("an undecodable input block was accepted"),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(error) => panic!("unexpected read result: {error}"),
+        }
+        drop(client);
+        server.join().unwrap();
     }
 }

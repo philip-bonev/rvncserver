@@ -31,7 +31,7 @@ use crate::clipboard::{
 };
 use crate::error::AppError;
 use crate::framebuffer::{Frame, FrameDamage, FrameStore};
-use crate::input::{ClientEvent, latin1_to_utf8, utf8_to_latin1};
+use crate::input::ClientEvent;
 use crate::rfb;
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(20);
@@ -407,7 +407,7 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
                 if let Some(text) = text {
                     if let Some(service) = clipboard_service.as_mut() {
                         crate::log_info!("clipboard: received remote text ({} bytes)", text.len());
-                        let text = latin1_to_utf8(&text);
+                        let text = String::from_utf8_lossy(&text).into_owned().into_bytes();
                         if let Err(error) = service.set_remote_text(text).await {
                             crate::log_warn!("clipboard: could not publish remote text: {error}");
                         }
@@ -438,7 +438,6 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
                                 match service.read_local_text().await {
                                     Ok(Some(ClipboardEvent::LocalText(text))) => {
                                         crate::log_info!("clipboard: read local text ({} bytes)", text.len());
-                                        let text = utf8_to_latin1(&text);
                                         if store.has_clients() && server_clipboard_tx.send(text).is_err() {
                                             crate::log_debug!("clipboard: no client is receiving updates; dropping update");
                                         }
