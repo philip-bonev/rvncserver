@@ -269,10 +269,12 @@ advertises Apple's non-standard `RFB 003.889` version and SecurityType 30.
 The server implements Apple's extended ServerInit, push framebuffer updates,
 session mode messages, and DH-key-encrypted keyboard/pointer input. Apple
 button-mask bits 2 and 3 are translated to the RFB middle/right convention.
-It accepts Apple's `SetEncryption` negotiation and AES-128-CBC record layer,
-including integrity/sequence checks and the initial framebuffer rekey. This
-legacy Apple format is not TLS or modern authenticated encryption; it is only
-used when the client requests it, and unencrypted sessions remain possible.
+The experimental Apple `SetEncryption` and AES-128-CBC record layer are
+implemented, including integrity/sequence checks and the initial framebuffer
+rekey, but are deliberately not advertised while macOS interoperability is
+unverified. Normal Apple DH sessions therefore retain the previous unencrypted
+session behavior. This legacy format is not TLS or modern authenticated
+encryption.
 Apple's gesture/scroll extension (message 0x17) is not implemented. When
 clipboard sharing is enabled, Apple DH sessions use Apple's `AutoPasteboard`
 and compressed pasteboard-archive messages rather
@@ -434,12 +436,12 @@ fill and JPEG rectangles do not use it.
   to at most 8 bytes, and permits offline guessing from captured challenges. Do
   not use it on untrusted networks.
 - Apple DH mode is experimental. `SetEncryption` and its initial rekey and
-  record framing are implemented, but live interoperability with macOS Screen
-  Sharing has not yet been verified. Apple uses legacy AES-128-CBC and SHA-1
+  record framing are implemented but not advertised until live interoperability
+  with macOS Screen Sharing is verified. Apple uses legacy AES-128-CBC and SHA-1
   here; this is not a substitute for TLS. Rekeying an already encrypted
   session is unsupported and closes the connection. The gesture/scroll
-  extension (message 0x17) remains unsupported. Without client-requested
-  `SetEncryption`, session traffic remains unencrypted after login.
+  extension (message 0x17) remains unsupported. Session traffic is unencrypted
+  after login.
   Verified live with macOS Screen Sharing in December 2026: authentication,
   push updates, mouse/keyboard input, and bidirectional pasteboard archive
   text work in a stable session. Cyrillic clipboard text was also verified.

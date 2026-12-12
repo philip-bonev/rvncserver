@@ -1036,7 +1036,8 @@ fn map_apple_pointer_mask(mask: u8) -> u8 {
 
 /// Bitmap of the Apple RFB 3.889 client message types this server accepts:
 /// type `t` is bit `7 - t % 8` of byte `t / 8`. Message types left out are
-/// never sent by the viewer — notably the scroll/gesture message (0x17).
+/// never sent by the viewer — notably SetEncryption (0x12) while its
+/// interoperability is unverified, and scroll/gesture (0x17).
 fn apple_client_message_bitmap(clipboard_enabled: bool) -> [u8; 16] {
     let mut bitmap = [0u8; 16];
     let mut message_types = vec![
@@ -1044,7 +1045,6 @@ fn apple_client_message_bitmap(clipboard_enabled: bool) -> [u8; 16] {
         APPLE_MSG_SET_MODE,
         APPLE_MSG_VIEWER_INFO,
         APPLE_MSG_ENCRYPTED_INPUT,
-        APPLE_MSG_SET_ENCRYPTION,
     ];
     if clipboard_enabled {
         message_types.extend([0x0b, APPLE_MSG_AUTO_PASTEBOARD, 0x1f]);
@@ -3530,11 +3530,15 @@ mod tests {
             "SetMode, AutoFrameBufferUpdate, and Apple fetch accepted"
         );
         assert_eq!(
-            bitmap[2], 0xa4,
-            "EncryptedInputEvent, SetEncryption, and Apple clipboard accepted"
+            bitmap[2], 0x84,
+            "EncryptedInputEvent and Apple clipboard accepted"
         );
         assert_eq!(bitmap[3], 0x01, "Apple pasteboard archive accepted");
-        assert_ne!(bitmap[2] & 0x20, 0, "SetEncryption is accepted");
+        assert_eq!(
+            bitmap[2] & 0x20,
+            0,
+            "SetEncryption remains unadvertised pending live verification"
+        );
         assert_eq!(bitmap[4], 0x40, "ViewerInfo accepted");
         assert_eq!(&payload[22..], b"test");
 
