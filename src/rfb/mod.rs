@@ -25,6 +25,7 @@
 //! - [`listener`] manages the TCP listener and per-client worker threads.
 
 mod apple_clipboard;
+mod apple_record;
 mod auth;
 mod damage;
 mod encoding;
@@ -49,6 +50,7 @@ use crate::cli::RfbEncoding;
 use crate::framebuffer::{DamageRect, FrameStore};
 use crate::input::ClientEvent;
 
+use apple_record::{AppleRecordKeys, AppleRecordLayer};
 use encoding::{
     ClientUpdateState, Encoding, EncodingPreferences, StreamCompressor, handle_update_request,
     select_encodings_with_allowlist, service_pending_update,
@@ -138,12 +140,12 @@ pub struct RfbConfig {
     pub authentication: Option<Arc<AuthenticationConfig>>,
 }
 
-enum ClientStream {
+enum ClientTransport {
     Plain(TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
 }
 
-impl Read for ClientStream {
+impl Read for ClientTransport {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Plain(stream) => stream.read(buffer),
@@ -152,7 +154,7 @@ impl Read for ClientStream {
     }
 }
 
-impl Write for ClientStream {
+impl Write for ClientTransport {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         match self {
             Self::Plain(stream) => stream.write(buffer),
@@ -165,6 +167,85 @@ impl Write for ClientStream {
             Self::Plain(stream) => stream.flush(),
             Self::Tls(stream) => stream.flush(),
         }
+    }
+}
+
+struct ClientStream {
+    transport: ClientTransport,
+    apple_record: Option<AppleRecordLayer>,
+}
+
+impl ClientStream {
+    fn plain(stream: TcpStream) -> Self {
+        Self {
+            transport: ClientTransport::Plain(stream),
+            apple_record: None,
+        }
+    }
+
+    fn tls(stream: rustls::StreamOwned<rustls::ServerConnection, TcpStream>) -> Self {
+        Self {
+            transport: ClientTransport::Tls(Box::new(stream)),
+            apple_record: None,
+        }
+    }
+
+    fn install_apple_record(&mut self, keys: AppleRecordKeys) -> io::Result<()> {
+        if self.apple_record.is_some() || !matches!(&self.transport, ClientTransport::Plain(_)) {
+            return Err(invalid_data(
+                "Apple record layer cannot be installed in this state",
+            ));
+        }
+        self.apple_record = Some(AppleRecordLayer::new(keys));
+        Ok(())
+    }
+
+    fn decrypt_apple_input(
+        &self,
+        wrap_key: &AppleSessionKey,
+        block: &mut [u8; 16],
+    ) -> io::Result<()> {
+        if let Some(record) = &self.apple_record {
+            record.decrypt_input_block(block)
+        } else {
+            wrap_key.decrypt_block(block)
+        }
+    }
+
+    fn enable_apple_record_read(&mut self) -> io::Result<()> {
+        self.apple_record
+            .as_mut()
+            .ok_or_else(|| invalid_data("Apple record keys have not been installed"))?
+            .enable_read()
+    }
+
+    #[cfg(test)]
+    fn is_plain(&self) -> bool {
+        matches!(self.transport, ClientTransport::Plain(_))
+    }
+}
+
+impl Read for ClientStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if let Some(record) = self.apple_record.as_mut()
+            && record.read_enabled()
+        {
+            return record.read(&mut self.transport, buffer);
+        }
+        self.transport.read(buffer)
+    }
+}
+
+impl Write for ClientStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if let Some(record) = self.apple_record.as_mut() {
+            return record.write(&mut self.transport, buffer);
+        }
+        self.transport.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.transport.flush()
     }
 }
 
@@ -323,6 +404,7 @@ fn handle_client(
     let mut latest_local_clipboard: Option<Vec<u8>> = None;
     let mut apple_clipboard_session_id = [0u8; 4];
     let mut apple_promise_retry_sent = false;
+    let mut apple_record_enabled = false;
     let mut held_input = if config.input_enabled {
         input_tx.map(|sender| ClientInputGuard::new(sender, shutdown))
     } else {
@@ -754,7 +836,7 @@ fn handle_client(
                 let key = apple_key
                     .as_ref()
                     .ok_or_else(|| invalid_data("Apple encrypted input without a session key"))?;
-                key.decrypt_block(&mut block)?;
+                stream.decrypt_apple_input(key, &mut block)?;
                 match (block[0], block[10]) {
                     (0xff, 0x00) => {
                         let down = block[1] != 0;
@@ -803,15 +885,68 @@ fn handle_client(
                     }
                 }
             }
-            0x12 => {
-                // SetEncryption belongs to Apple's encrypted record layer,
-                // which is not implemented. The viewer only asks for it with
-                // its encryptionLevel preference at 2; the default keeps the
-                // session clear.
-                return Err(invalid_data(
-                    "client requested Apple's encrypted record layer \
-                     (SetEncryption), which is not supported",
-                ));
+            APPLE_MSG_SET_ENCRYPTION if apple_key.is_some() => {
+                let mut header = [0u8; 3];
+                read_exact_interruptible(&mut message, &mut header, shutdown)?;
+                if header[0] != 0 {
+                    return Err(invalid_data("invalid Apple SetEncryption padding"));
+                }
+                let command = u16::from_be_bytes([header[1], header[2]]);
+                match command {
+                    1 => {
+                        if apple_record_enabled {
+                            return Err(invalid_data("Apple record rekey is not supported"));
+                        }
+                        let version = read_u16(&mut message, shutdown)?;
+                        let method_count = usize::from(read_u16(&mut message, shutdown)?);
+                        if version != 1 || method_count == 0 || method_count > 100 {
+                            return Err(invalid_data("invalid Apple SetEncryption method list"));
+                        }
+                        let mut supports_cbc = false;
+                        for _ in 0..method_count {
+                            supports_cbc |= read_u32(&mut message, shutdown)? == 1;
+                        }
+                        drop(message);
+                        if !supports_cbc {
+                            return Err(invalid_data(
+                                "Apple client does not offer the supported CBC record method",
+                            ));
+                        }
+                        let wrap_key = apple_key
+                            .as_ref()
+                            .ok_or_else(|| invalid_data("Apple DH wrap key is unavailable"))?;
+                        let (rekey, keys) = wrap_key.create_record_rekey()?;
+                        let update = apple_rekey_update(&rekey);
+                        // The rekey itself is the final cleartext server message.
+                        write_all_interruptible(&mut stream, &update, shutdown)?;
+                        stream.install_apple_record(keys)?;
+                        apple_record_enabled = true;
+                        crate::log_info!("rfb: enabled Apple encrypted record output");
+                    }
+                    2 => {
+                        let version = read_u16(&mut message, shutdown)?;
+                        let enabled = read_u16(&mut message, shutdown)?;
+                        if version != 1 || enabled != 0 {
+                            return Err(invalid_data("invalid Apple SetEncryption input toggle"));
+                        }
+                        drop(message);
+                        if !apple_record_enabled {
+                            return Err(invalid_data(
+                                "Apple input encryption enabled before the record rekey",
+                            ));
+                        }
+                        stream.enable_apple_record_read()?;
+                        crate::log_info!("rfb: enabled Apple encrypted record input");
+                    }
+                    _ => {
+                        return Err(invalid_data(format!(
+                            "unsupported Apple SetEncryption command {command}"
+                        )));
+                    }
+                }
+            }
+            APPLE_MSG_SET_ENCRYPTION => {
+                return Err(invalid_data("Apple SetEncryption used outside Apple DH"));
             }
             other => {
                 return Err(invalid_data(format!(
@@ -836,6 +971,18 @@ const APPLE_MSG_AUTO_PASTEBOARD: u8 = 0x15;
 
 /// Apple RFB 3.889 client message: an AES-encrypted key or pointer event.
 const APPLE_MSG_ENCRYPTED_INPUT: u8 = 0x10;
+
+/// Apple RFB 3.889 client message: negotiate the encrypted record layer.
+const APPLE_MSG_SET_ENCRYPTION: u8 = 0x12;
+
+fn apple_rekey_update(payload: &[u8; 36]) -> [u8; 52] {
+    let mut update = [0u8; 52];
+    update[2..4].copy_from_slice(&1u16.to_be_bytes());
+    // Zero-size rectangle with Apple's EncodeEncryptionInfo pseudo-encoding.
+    update[12..16].copy_from_slice(&0x44fu32.to_be_bytes());
+    update[16..].copy_from_slice(payload);
+    update
+}
 
 fn write_server_init(
     stream: &mut (impl Read + Write),
@@ -889,9 +1036,7 @@ fn map_apple_pointer_mask(mask: u8) -> u8 {
 
 /// Bitmap of the Apple RFB 3.889 client message types this server accepts:
 /// type `t` is bit `7 - t % 8` of byte `t / 8`. Message types left out are
-/// never sent by the viewer — notably `SetEncryption` (0x12), so the session
-/// stays in cleartext, and the scroll/gesture message (0x17), so input
-/// arrives as plain RFB events.
+/// never sent by the viewer — notably the scroll/gesture message (0x17).
 fn apple_client_message_bitmap(clipboard_enabled: bool) -> [u8; 16] {
     let mut bitmap = [0u8; 16];
     let mut message_types = vec![
@@ -899,6 +1044,7 @@ fn apple_client_message_bitmap(clipboard_enabled: bool) -> [u8; 16] {
         APPLE_MSG_SET_MODE,
         APPLE_MSG_VIEWER_INFO,
         APPLE_MSG_ENCRYPTED_INPUT,
+        APPLE_MSG_SET_ENCRYPTION,
     ];
     if clipboard_enabled {
         message_types.extend([0x0b, APPLE_MSG_AUTO_PASTEBOARD, 0x1f]);
@@ -934,7 +1080,7 @@ fn negotiate_authentication(
         }
         Some(AuthenticationConfig::Vnc { password }) => {
             negotiate_vnc_auth(&mut tcp_stream, version, password, true, shutdown)?;
-            ClientStream::Plain(tcp_stream)
+            ClientStream::plain(tcp_stream)
         }
         Some(AuthenticationConfig::VncTls { tls, password }) => {
             negotiate_vnc_tls_with_fallback(tcp_stream, version, tls, password, shutdown)?
@@ -949,7 +1095,7 @@ fn negotiate_authentication(
                 password,
                 shutdown,
             )?);
-            ClientStream::Plain(tcp_stream)
+            ClientStream::plain(tcp_stream)
         }
         None => {
             match version {
@@ -980,7 +1126,7 @@ fn negotiate_authentication(
                     ));
                 }
             }
-            ClientStream::Plain(tcp_stream)
+            ClientStream::plain(tcp_stream)
         }
     });
     stream.map(|stream| (stream, apple_key))
@@ -3384,11 +3530,11 @@ mod tests {
             "SetMode, AutoFrameBufferUpdate, and Apple fetch accepted"
         );
         assert_eq!(
-            bitmap[2], 0x84,
-            "EncryptedInputEvent and Apple clipboard messages accepted"
+            bitmap[2], 0xa4,
+            "EncryptedInputEvent, SetEncryption, and Apple clipboard accepted"
         );
         assert_eq!(bitmap[3], 0x01, "Apple pasteboard archive accepted");
-        assert_eq!(bitmap[2] & 0x20, 0, "SetEncryption is not accepted");
+        assert_ne!(bitmap[2] & 0x20, 0, "SetEncryption is accepted");
         assert_eq!(bitmap[4], 0x40, "ViewerInfo accepted");
         assert_eq!(&payload[22..], b"test");
 
@@ -3456,6 +3602,79 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[test]
+    fn apple_set_encryption_rekeys_then_protects_both_directions() {
+        use aes::Aes128;
+        use aes::cipher::{BlockCipherDecrypt, KeyInit};
+
+        let (address, server, _store, mut input_rx, _clipboard_rx, _clipboard_tx) =
+            spawn_apple_server(64, 32, true);
+        let (mut client, login_key) = drive_apple_prelude(address, true);
+
+        // SetEncryption(1), version 1, one offered record method: AES-CBC.
+        client
+            .write_all(&[0x12, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1])
+            .unwrap();
+
+        // The one-rectangle rekey is the final cleartext server message.
+        let mut rekey_update = [0u8; 52];
+        client.read_exact(&mut rekey_update).unwrap();
+        assert_eq!(&rekey_update[..4], &[0, 0, 0, 1]);
+        assert_eq!(&rekey_update[4..12], &[0; 8]);
+        assert_eq!(
+            &rekey_update[12..16],
+            &0x44fu32.to_be_bytes(),
+            "rekey uses Apple's EncodeEncryptionInfo pseudo-encoding"
+        );
+        assert_eq!(&rekey_update[16..20], &1u32.to_be_bytes());
+
+        let wrapping_cipher = Aes128::new_from_slice(&login_key).unwrap();
+        let mut record_key: [u8; 16] = rekey_update[20..36].try_into().unwrap();
+        let mut record_iv: [u8; 16] = rekey_update[36..52].try_into().unwrap();
+        wrapping_cipher.decrypt_block((&mut record_key).into());
+        wrapping_cipher.decrypt_block((&mut record_iv).into());
+
+        let mut client_writer = AppleRecordLayer::new(AppleRecordKeys::new(record_key, record_iv));
+        let mut client_reader = AppleRecordLayer::new(AppleRecordKeys::new(record_key, record_iv));
+        client_reader.enable_read().unwrap();
+
+        // The client's input toggle remains in the cleartext prelude. After it,
+        // its RFB messages arrive as encrypted records.
+        client.write_all(&[0x12, 0, 0, 2, 0, 1, 0, 0]).unwrap();
+        let mut arm = vec![0x09, 0, 0, 1];
+        arm.extend_from_slice(&0u32.to_be_bytes());
+        arm.extend_from_slice(&0u16.to_be_bytes());
+        arm.extend_from_slice(&0u16.to_be_bytes());
+        arm.extend_from_slice(&64u16.to_be_bytes());
+        arm.extend_from_slice(&32u16.to_be_bytes());
+        let mut wire = std::io::Cursor::new(Vec::new());
+        client_writer.write(&mut wire, &arm).unwrap();
+        client.write_all(&wire.into_inner()).unwrap();
+
+        // The initial push arrives under the newly installed server record key.
+        let mut update_header = [0u8; 4];
+        client_reader.read(&mut client, &mut update_header).unwrap();
+        assert_eq!(update_header, [0, 0, 0, 1]);
+
+        // A pointer event in the opposite direction is also decrypted with the
+        // rekeyed record key before reaching the portal event queue.
+        let pointer = [5, 0, 0, 12, 0, 34];
+        let mut wire = std::io::Cursor::new(Vec::new());
+        client_writer.write(&mut wire, &pointer).unwrap();
+        client.write_all(&wire.into_inner()).unwrap();
+        assert_eq!(
+            input_rx.blocking_recv(),
+            Some(ClientEvent::Pointer {
+                x: 12,
+                y: 34,
+                buttons: 0,
+            })
+        );
+
+        drop(client);
+        server.join().unwrap();
+    }
+
     /// An armed rectangle outside the framebuffer is untrusted input and
     /// must end the session rather than be encoded.
     #[test]
@@ -3492,16 +3711,16 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// SetEncryption belongs to Apple's encrypted record layer, which this
-    /// server does not implement; it must be refused, not misparsed.
+    /// Methods the server does not implement must be refused without starting
+    /// the record layer.
     #[test]
-    fn apple_encrypted_record_layer_is_refused_cleanly() {
+    fn apple_set_encryption_rejects_an_unsupported_method() {
         let (address, server, _store, _input_rx, _clipboard_rx, _clipboard_tx) =
             spawn_apple_server(64, 32, false);
         let (mut client, _key) = drive_apple_prelude(address, false);
 
         client
-            .write_all(&[0x12, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 1])
+            .write_all(&[0x12, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 2])
             .unwrap();
         let mut probe = [0u8; 1];
         match client.read(&mut probe) {

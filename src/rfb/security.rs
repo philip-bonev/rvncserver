@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aes::Aes128;
-use aes::cipher::{BlockCipherDecrypt, KeyInit as AesKeyInit};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit as AesKeyInit};
 use crypto_bigint::zeroize::Zeroize;
 use crypto_bigint::{BoxedUint, Odd, Resize};
 use des::Des;
@@ -32,6 +32,7 @@ use md5::{Digest, Md5};
 
 use super::ClientStream;
 use super::RfbVersion;
+use super::apple_record::AppleRecordKeys;
 use super::{
     invalid_data, read_exact_interruptible, read_u8, read_u32, shutdown_error,
     write_all_interruptible,
@@ -146,7 +147,7 @@ pub(super) fn negotiate_vnc_tls_with_fallback(
                 "security warning: client negotiated RFB 3.3; falling back to unencrypted VNC authentication"
             );
             negotiate_vnc_auth(&mut tcp_stream, version, password, true, shutdown)?;
-            Ok(ClientStream::Plain(tcp_stream))
+            Ok(ClientStream::plain(tcp_stream))
         }
         RfbVersion::V3_8 => {
             // Explicit combined mode permits clients to choose either TLS or
@@ -162,7 +163,7 @@ pub(super) fn negotiate_vnc_tls_with_fallback(
                         "security warning: client selected unencrypted VNC authentication instead of VeNCrypt X509Vnc"
                     );
                     negotiate_vnc_auth(&mut tcp_stream, version, password, false, shutdown)?;
-                    Ok(ClientStream::Plain(tcp_stream))
+                    Ok(ClientStream::plain(tcp_stream))
                 }
                 SECURITY_TYPE_VENCRYPT => {
                     // X509Vnc is offered first so clients that can verify the
@@ -186,7 +187,7 @@ pub(super) fn negotiate_vnc_tls_with_fallback(
                                 false,
                                 shutdown,
                             )?;
-                            Ok(ClientStream::Plain(tcp_stream))
+                            Ok(ClientStream::plain(tcp_stream))
                         }
                         VENCRYPT_SUBTYPE_X509_VNC => {
                             let mut stream = vencrypt_tls_handshake(tcp_stream, tls, shutdown)?;
@@ -291,9 +292,9 @@ fn vencrypt_tls_handshake(
         }
     }
 
-    Ok(ClientStream::Tls(Box::new(rustls::StreamOwned::new(
+    Ok(ClientStream::tls(rustls::StreamOwned::new(
         connection, tcp_stream,
-    ))))
+    )))
 }
 
 /// VeNCrypt 0.2 sub-type negotiation: the version exchange, the offered
@@ -512,9 +513,46 @@ impl AppleSessionKey {
         block.copy_from_slice(&aes_block);
         Ok(())
     }
+
+    fn encrypt_block(&self, block: &mut [u8; 16]) -> io::Result<()> {
+        let cipher = Aes128::new_from_slice(&self.0)
+            .map_err(|_| invalid_data("could not initialize Apple DH AES cipher"))?;
+        let mut aes_block = aes::Block::default();
+        aes_block.copy_from_slice(block);
+        cipher.encrypt_block(&mut aes_block);
+        block.copy_from_slice(&aes_block);
+        Ok(())
+    }
+
+    /// Create Apple's initial rekey payload and the corresponding CBC keys.
+    pub(super) fn create_record_rekey(&self) -> io::Result<([u8; 36], AppleRecordKeys)> {
+        let mut key = SecretBlock([0; 16]);
+        let mut iv = SecretBlock([0; 16]);
+        File::open("/dev/urandom")?.read_exact(&mut key.0)?;
+        File::open("/dev/urandom")?.read_exact(&mut iv.0)?;
+
+        let mut wrapped_key = SecretBlock(key.0);
+        let mut wrapped_iv = SecretBlock(iv.0);
+        self.encrypt_block(&mut wrapped_key.0)?;
+        self.encrypt_block(&mut wrapped_iv.0)?;
+        let mut payload = [0u8; 36];
+        payload[..4].copy_from_slice(&1u32.to_be_bytes());
+        payload[4..20].copy_from_slice(&wrapped_key.0);
+        payload[20..].copy_from_slice(&wrapped_iv.0);
+
+        Ok((payload, AppleRecordKeys::new(key.0, iv.0)))
+    }
 }
 
 impl Drop for AppleSessionKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+struct SecretBlock([u8; 16]);
+
+impl Drop for SecretBlock {
     fn drop(&mut self) {
         self.0.zeroize();
     }
@@ -932,7 +970,7 @@ mod tests {
                 b"password",
                 &AtomicBool::new(false),
             )?;
-            assert!(matches!(result, ClientStream::Plain(_)));
+            assert!(result.is_plain());
             Ok::<(), io::Error>(())
         });
 
@@ -1027,7 +1065,7 @@ mod tests {
                 b"password",
                 &AtomicBool::new(false),
             )?;
-            assert!(matches!(result, ClientStream::Plain(_)));
+            assert!(result.is_plain());
             Ok::<(), io::Error>(())
         });
 
@@ -1065,7 +1103,7 @@ mod tests {
                 b"password",
                 &AtomicBool::new(false),
             )?;
-            assert!(matches!(result, ClientStream::Plain(_)));
+            assert!(result.is_plain());
             Ok::<(), io::Error>(())
         });
 
