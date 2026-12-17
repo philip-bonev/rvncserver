@@ -445,10 +445,11 @@ fill and JPEG rectangles do not use it.
   and advertised. Apple uses legacy AES-128-CBC and SHA-1 here; this is not a
   substitute for TLS. Rekeying an already encrypted session is unsupported and
   closes the connection. `SetServerScaling` is honoured: the framebuffer is
-  rendered at the requested factor and the layout reports it, with pointer
-  coordinates kept in the unscaled framebuffer. The gesture/scroll extension
-  (message 0x17) remains unsupported. Without client-requested
-  `SetEncryption`, session traffic remains unencrypted after login.
+  rendered at the requested factor with Lanczos-3 resampling and the layout
+  reports it, with pointer coordinates kept in the unscaled framebuffer. The
+  gesture/scroll extension (message 0x17) remains unsupported. Without
+  client-requested `SetEncryption`, session traffic remains unencrypted after
+  login.
   Verified live with macOS Screen Sharing in December 2026 in Standard mode:
   login, the encrypted record layer, display layout, server-side scaling,
   framebuffer updates, cursor and pointer input all work in a stable session.

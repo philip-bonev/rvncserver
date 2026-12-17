@@ -594,37 +594,116 @@ pub(super) fn scaled_size(frame: &Frame, scale: f64) -> io::Result<(u16, u16)> {
     Ok((width, height))
 }
 
-/// A rectangle in the scaled framebuffer the client addresses.
+/// A rectangle in the scaled framebuffer the client addresses. The edges are
+/// rounded outward so neighbouring rectangles still overlap after scaling:
+/// rounding each edge inward leaves unpainted hairlines between them.
 fn scale_rect(rect: DamageRect, scale: f64) -> DamageRect {
-    let scale_edge = |value: u32| ((f64::from(value) * scale).round() as u32).max(1);
-    let x = (f64::from(rect.x) * scale).round() as u32;
-    let y = (f64::from(rect.y) * scale).round() as u32;
-    let right = (f64::from(rect.x.saturating_add(rect.width)) * scale).round() as u32;
-    let bottom = (f64::from(rect.y.saturating_add(rect.height)) * scale).round() as u32;
+    let x = (f64::from(rect.x) * scale).floor() as u32;
+    let y = (f64::from(rect.y) * scale).floor() as u32;
+    let right = (f64::from(rect.x.saturating_add(rect.width)) * scale).ceil() as u32;
+    let bottom = (f64::from(rect.y.saturating_add(rect.height)) * scale).ceil() as u32;
     DamageRect {
         x,
         y,
-        width: scale_edge(rect.width).min(right.saturating_sub(x).max(1)),
-        height: scale_edge(rect.height).min(bottom.saturating_sub(y).max(1)),
+        width: right.saturating_sub(x).max(1),
+        height: bottom.saturating_sub(y).max(1),
     }
 }
 
-/// The frame rendered at the applied scale, with the cursor composited into it
-/// the way [`FrameView`] composes the unscaled one.
-fn scaled_frame(view: &FrameView<'_>, scale: f64) -> io::Result<Frame> {
-    let (width, height) = scaled_size(view.frame, scale)?;
-    let mut pixels = vec![0u8; usize::from(width) * usize::from(height) * 4];
-    for y in 0..usize::from(height) {
-        let source_y = ((y as f64) / scale) as u32;
-        for x in 0..usize::from(width) {
-            let source_x = ((x as f64) / scale) as u32;
-            let bgra = view.pixel(source_x, source_y)?;
-            let at = (y * usize::from(width) + x) * 4;
-            pixels[at..at + 4].copy_from_slice(&bgra);
+/// The Lanczos-3 kernel: the interpolation weight at `x` samples.
+fn lanczos3(x: f64) -> f64 {
+    let x = x.abs();
+    if x == 0.0 {
+        return 1.0;
+    }
+    if x >= 3.0 {
+        return 0.0;
+    }
+    let pix = std::f64::consts::PI * x;
+    (pix.sin() / pix) * ((pix / 3.0).sin() / (pix / 3.0))
+}
+
+/// The rectangle rendered at the applied scale, with the cursor composited
+/// into the source the way [`FrameView`] composes the unscaled frame. Each
+/// scaled pixel is a separable Lanczos-3 resampling of the rectangle's own
+/// pixels, which keeps the work proportional to the damage rather than the
+/// desktop. The sampling is anchored to the rectangle's place in the scaled
+/// framebuffer so a damage rectangle lands exactly where the whole repaint
+/// painted it.
+fn scaled_frame(view: &FrameView<'_>, rect: DamageRect, scale: f64) -> io::Result<Frame> {
+    let scaled = scale_rect(rect, scale);
+    let width = scaled.width as usize;
+    let height = scaled.height as usize;
+    if width == 0 || height == 0 {
+        return Err(invalid_data("scaled rectangle is empty"));
+    }
+    let source_x = rect.x as usize;
+    let source_y = rect.y as usize;
+    let source_width = rect.width as usize;
+    let source_height = rect.height as usize;
+
+    // Horizontal pass over the rectangle's own source rows.
+    let mut horizontal = vec![0f32; source_height * width * 4];
+    for y in 0..source_height {
+        for x in 0..width {
+            let centre =
+                (f64::from(scaled.x + x as u32) + 0.5) / f64::from(scale) - 0.5 - f64::from(rect.x);
+            let first = (centre - 2.0).floor().max(0.0) as usize;
+            let last = (centre + 3.0).ceil().min(source_width as f64) as usize;
+            let mut sums = [0f32; 4];
+            let mut weights = 0f32;
+            for sample in first..last {
+                let weight = lanczos3(f64::from(sample as u32) - centre) as f32;
+                let bgra = view.pixel((source_x + sample) as u32, (source_y + y) as u32)?;
+                for channel in 0..4 {
+                    sums[channel] += f32::from(bgra[channel]) * weight;
+                }
+                weights += weight;
+            }
+            let at = (y * width + x) * 4;
+            if weights == 0.0 {
+                let sample = first.min(source_width.saturating_sub(1));
+                let bgra = view.pixel((source_x + sample) as u32, (source_y + y) as u32)?;
+                for channel in 0..4 {
+                    horizontal[at + channel] = f32::from(bgra[channel]);
+                }
+            } else {
+                for channel in 0..4 {
+                    horizontal[at + channel] = sums[channel] / weights;
+                }
+            }
         }
     }
-    Frame::new(u32::from(width), u32::from(height), pixels)
-        .map_err(|error| invalid_data(error.to_string()))
+
+    // Vertical pass into the scaled rectangle.
+    let mut pixels = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let centre =
+            (f64::from(scaled.y + y as u32) + 0.5) / f64::from(scale) - 0.5 - f64::from(rect.y);
+        let first = (centre - 2.0).floor().max(0.0) as usize;
+        let last = (centre + 3.0).ceil().min(source_height as f64) as usize;
+        for x in 0..width {
+            let mut sums = [0f32; 4];
+            let mut weights = 0f32;
+            for sample in first..last {
+                let weight = lanczos3(f64::from(sample as u32) - centre) as f32;
+                let at = (sample * width + x) * 4;
+                for channel in 0..4 {
+                    sums[channel] += horizontal[at + channel] * weight;
+                }
+                weights += weight;
+            }
+            let at = (y * width + x) * 4;
+            for channel in 0..4 {
+                pixels[at + channel] = if weights == 0.0 {
+                    horizontal[at + channel].round().clamp(0.0, 255.0) as u8
+                } else {
+                    (sums[channel] / weights).round().clamp(0.0, 255.0) as u8
+                };
+            }
+        }
+    }
+    Frame::new(scaled.width, scaled.height, pixels).map_err(|error| invalid_data(error.to_string()))
 }
 
 /// Announce a framebuffer resize to the client when the frame no longer
@@ -747,18 +826,9 @@ pub(super) fn send_update(
     );
     let shadow_enabled = state.copy_rect_enabled && !embed;
     // SetServerScaling: the client addresses the frame rendered at the
-    // applied factor. The pixels come from a scaled view and the rectangles
-    // are translated to it, while the CopyRect shadow and the copy-source
-    // search stay in the framebuffer's own pixels.
-    let scaled;
-    let scaled_view;
-    let encode_view: &FrameView<'_> = if state.scale == 1.0 {
-        &view
-    } else {
-        scaled = scaled_frame(&view, state.scale)?;
-        scaled_view = FrameView::new(&scaled, None);
-        &scaled_view
-    };
+    // applied factor. Each rectangle's own pixels are resampled as they are
+    // encoded, while the CopyRect shadow and the copy-source search stay in
+    // the framebuffer's own pixels.
 
     let rectangle_count =
         rectangles.len() + usize::from(send_cursor) + usize::from(send_pointer_pos);
@@ -791,6 +861,28 @@ pub(super) fn send_update(
         }
 
         let encode_rect = scale_rect(*rect, state.scale);
+        // The encoder sees the rectangle's own scaled pixels and a rectangle
+        // inside them; the message carries the rectangle where it belongs in
+        // the scaled framebuffer.
+        let encode_frame;
+        let encode_view_holder;
+        let encode_view: &FrameView<'_> = if state.scale == 1.0 {
+            &view
+        } else {
+            encode_frame = scaled_frame(&view, *rect, state.scale)?;
+            encode_view_holder = FrameView::new(&encode_frame, None);
+            &encode_view_holder
+        };
+        let encode_local = if state.scale == 1.0 {
+            *rect
+        } else {
+            DamageRect {
+                x: 0,
+                y: 0,
+                width: encode_rect.width,
+                height: encode_rect.height,
+            }
+        };
         let x = u16::try_from(encode_rect.x)
             .map_err(|_| invalid_data("rectangle x exceeds RFB limit"))?;
         let y = u16::try_from(encode_rect.y)
@@ -851,7 +943,7 @@ pub(super) fn send_update(
             send_hextile_rectangle(
                 stream,
                 encode_view,
-                encode_rect,
+                encode_local,
                 state.pixel_format,
                 shutdown,
             )?;
@@ -865,7 +957,7 @@ pub(super) fn send_update(
             send_zrle_rectangle(
                 stream,
                 encode_view,
-                encode_rect,
+                encode_local,
                 state.pixel_format,
                 &mut state.zrle_compressor,
                 shutdown,
@@ -880,7 +972,7 @@ pub(super) fn send_update(
             send_zlib_rectangle(
                 stream,
                 encode_view,
-                encode_rect,
+                encode_local,
                 state.pixel_format,
                 &mut state.zlib_compressor,
                 shutdown,
@@ -895,7 +987,7 @@ pub(super) fn send_update(
             send_tight_rectangle(
                 stream,
                 encode_view,
-                encode_rect,
+                encode_local,
                 state.pixel_format,
                 &mut state.tight,
                 shutdown,
@@ -909,7 +1001,7 @@ pub(super) fn send_update(
         send_raw_rectangle(
             stream,
             encode_view,
-            encode_rect,
+            encode_local,
             state.pixel_format,
             shutdown,
         )?;
@@ -943,6 +1035,15 @@ pub(super) fn send_update(
                     (scaled.x as i32, scaled.y as i32)
                 })
                 .unwrap_or((0, 0));
+            crate::log_debug!(
+                "rfb: Apple cursor shape {}x{} at ({}, {}), hotspot ({}, {})",
+                shape.width,
+                shape.height,
+                position.0,
+                position.1,
+                shape.hotspot.0,
+                shape.hotspot.1
+            );
             send_rich_cursor(stream, shape, position, state.pixel_format, shutdown)?;
             state.sent_cursor_shape_sequence = state.cursor_snapshot.shape_sequence;
         }
@@ -957,6 +1058,13 @@ pub(super) fn send_update(
                     height: 1,
                 },
                 state.scale,
+            );
+            crate::log_debug!(
+                "rfb: Apple cursor position ({}, {}) -> ({}, {})",
+                position.0,
+                position.1,
+                scaled_position.x,
+                scaled_position.y
             );
             let (encode_width, encode_height) = scaled_size(frame, state.scale)?;
             send_pointer_position(
@@ -974,7 +1082,8 @@ pub(super) fn send_update(
     write_all_interruptible(socket, &message, shutdown)
 }
 
-/// The cursor shape as the scaled framebuffer carries it.
+/// The cursor shape as the scaled framebuffer carries it, averaged over the
+/// source pixels each scaled pixel covers.
 fn scaled_cursor_shape(
     shape: &crate::cursor::CursorShape,
     scale: f64,
@@ -983,14 +1092,28 @@ fn scaled_cursor_shape(
     let height = ((f64::from(shape.height) * scale).round() as u16).max(1);
     let mut pixels = vec![0u8; usize::from(width) * usize::from(height) * 4];
     for y in 0..usize::from(height) {
-        let source_y = ((y as f64) / scale) as usize;
+        let top = (y as f64 / scale) as usize;
+        let bottom =
+            (((y + 1) as f64 / scale).ceil() as usize).clamp(top + 1, usize::from(shape.height));
         for x in 0..usize::from(width) {
-            let source_x = ((x as f64) / scale) as usize;
-            let source = (source_y.min(usize::from(shape.height) - 1) * usize::from(shape.width)
-                + source_x.min(usize::from(shape.width) - 1))
-                * 4;
+            let left = (x as f64 / scale) as usize;
+            let right = (((x + 1) as f64 / scale).ceil() as usize)
+                .clamp(left + 1, usize::from(shape.width));
+            let mut sums = [0u32; 4];
+            let mut samples = 0u32;
+            for source_y in top..bottom {
+                for source_x in left..right {
+                    let source = (source_y * usize::from(shape.width) + source_x) * 4;
+                    for channel in 0..4 {
+                        sums[channel] += u32::from(shape.pixels[source + channel]);
+                    }
+                    samples += 1;
+                }
+            }
             let at = (y * usize::from(width) + x) * 4;
-            pixels[at..at + 4].copy_from_slice(&shape.pixels[source..source + 4]);
+            for channel in 0..4 {
+                pixels[at + channel] = (sums[channel].saturating_add(samples / 2) / samples) as u8;
+            }
         }
     }
     Ok(crate::cursor::CursorShape {
