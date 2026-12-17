@@ -52,8 +52,9 @@ use crate::input::ClientEvent;
 
 use apple_record::{AppleRecordKeys, AppleRecordLayer};
 use encoding::{
-    ClientUpdateState, Encoding, EncodingPreferences, StreamCompressor, handle_update_request,
-    select_encodings_with_allowlist, service_pending_update,
+    ClientUpdateState, Encoding, EncodingPreferences, PendingUpdate, StreamCompressor,
+    handle_update_request, select_encodings_with_allowlist, service_pending_update,
+    sync_session_size,
 };
 use pixel::{PixelFormat, server_pixel_format};
 use security::{
@@ -383,12 +384,15 @@ fn handle_client(
         cursor_enabled: config.cursor_enabled,
         rich_cursor_enabled: false,
         pointer_pos_enabled: false,
+        pointer_pos_encoding: encoding::ENCODING_POINTER_POS,
         cursor_snapshot: crate::cursor::CursorSnapshot::default(),
         sent_cursor_shape_sequence: 0,
         sent_cursor_position_sequence: 0,
         drawn_cursor: None,
         desktop_size_enabled: false,
         armed: None,
+        repaint_owed: true,
+        scale: 1.0,
         session_size: (config.width, config.height),
     };
     let mut last_client_message = Instant::now();
@@ -405,6 +409,9 @@ fn handle_client(
     let mut apple_clipboard_session_id = [0u8; 4];
     let mut apple_promise_retry_sent = false;
     let mut apple_record_enabled = false;
+    // The screen Apple's display layout reports as being sent; SetDisplay
+    // switches it, and the layout echoes it back as the confirmation.
+    let mut apple_current_display = 1u32;
     let mut held_input = if config.input_enabled {
         input_tx.map(|sender| ClientInputGuard::new(sender, shutdown))
     } else {
@@ -457,6 +464,10 @@ fn handle_client(
                 update_state.pixel_format = handle_set_pixel_format(&mut message, shutdown)?;
                 update_state.client_pixels = None;
                 update_state.sent_cursor_shape_sequence = 0;
+                // A pixel format change relabels the client's framebuffer and
+                // clears what it holds; the full content follows the next
+                // arming, after the setup burst this message belongs to.
+                update_state.repaint_owed = true;
                 crate::log_debug!(
                     "rfb: client pixel format: {}bpp depth {} {}-endian, RGB max=({},{},{}), shifts=({},{},{})",
                     update_state.pixel_format.bits_per_pixel,
@@ -475,17 +486,21 @@ fn handle_client(
                 );
             }
             2 => {
-                let preferences =
+                let (preferences, apple_metadata) =
                     handle_set_encodings(&mut message, config.encodings.as_deref(), shutdown)?;
+                drop(message);
                 update_state.encoding = preferences.preferred;
                 if preferences.rich_cursor && !update_state.rich_cursor_enabled {
                     update_state.sent_cursor_shape_sequence = 0;
                 }
-                if preferences.pointer_pos && !update_state.pointer_pos_enabled {
+                if preferences.pointer_pos.is_some() && !update_state.pointer_pos_enabled {
                     update_state.sent_cursor_position_sequence = 0;
                 }
                 update_state.rich_cursor_enabled = preferences.rich_cursor;
-                update_state.pointer_pos_enabled = preferences.pointer_pos;
+                update_state.pointer_pos_enabled = preferences.pointer_pos.is_some();
+                update_state.pointer_pos_encoding = preferences
+                    .pointer_pos
+                    .unwrap_or(encoding::ENCODING_POINTER_POS);
                 update_state.desktop_size_enabled = preferences.desktop_size;
                 if update_state.copy_rect_enabled != preferences.copy_rect {
                     update_state.client_pixels = None;
@@ -510,7 +525,7 @@ fn handle_client(
                     } else {
                         "not offered"
                     },
-                    if preferences.pointer_pos {
+                    if preferences.pointer_pos.is_some() {
                         "enabled"
                     } else {
                         "not offered"
@@ -518,6 +533,16 @@ fn handle_client(
                     preferences.jpeg_quality,
                     preferences.compression_level,
                 );
+                // macOS reports its displays again after every SetEncodings
+                // that lists DisplayInfo or the layout encoding.
+                if apple_metadata && apple_record_enabled {
+                    let (width, height) = update_state.session_size;
+                    let layout = apple_layout_for(store, &update_state, apple_current_display)?;
+                    write_all_interruptible(&mut stream, &layout, shutdown)?;
+                    crate::log_debug!("rfb: sent Apple display layout {width}x{height}");
+                    update_state.repaint_owed = true;
+                    queue_full_refresh(&mut update_state);
+                }
             }
             3 => {
                 handle_update_request(&mut message, store, &mut update_state, shutdown)?;
@@ -595,7 +620,8 @@ fn handle_client(
                         pointer_input_warned = true;
                     }
                 } else if let Some(held_input) = &mut held_input {
-                    held_input.pointer(x, y, buttons)?;
+                    let (frame_x, frame_y) = to_frame_position(x, y, update_state.scale);
+                    held_input.pointer(frame_x, frame_y, buttons)?;
                 } else if !pointer_input_warned {
                     crate::log_debug!("rfb: pointer input is disabled; event ignored");
                     pointer_input_warned = true;
@@ -748,13 +774,11 @@ fn handle_client(
                 let rect_width = u16::from_be_bytes([body[11], body[12]]);
                 let rect_height = u16::from_be_bytes([body[13], body[14]]);
                 let (width, height) = update_state.session_size;
-                validate_rectangle(x, y, rect_width, rect_height, width, height)?;
-                let rect = DamageRect {
-                    x: u32::from(x),
-                    y: u32::from(y),
-                    width: u32::from(rect_width),
-                    height: u32::from(rect_height),
-                };
+                let rect = clamp_damage_rect(x, y, rect_width, rect_height, (width, height))?;
+                // The arming rectangle is in the scaled framebuffer the
+                // client addresses; the damage it covers is in the frame's
+                // own pixels.
+                let rect = to_frame_rect(rect, update_state.scale);
                 if interval_us == u32::MAX {
                     // An all-ones interval means the session is paused.
                     update_state.disarm_push();
@@ -872,7 +896,8 @@ fn handle_client(
                                 pointer_input_warned = true;
                             }
                         } else if let Some(held_input) = &mut held_input {
-                            held_input.pointer(x, y, buttons)?;
+                            let (frame_x, frame_y) = to_frame_position(x, y, update_state.scale);
+                            held_input.pointer(frame_x, frame_y, buttons)?;
                         } else if !pointer_input_warned {
                             crate::log_debug!("rfb: pointer input is disabled; event ignored");
                             pointer_input_warned = true;
@@ -885,6 +910,66 @@ fn handle_client(
                     }
                 }
             }
+            APPLE_MSG_SET_SERVER_SCALING => {
+                // type, a pad byte, and the factor as a big-endian f64.
+                let mut body = [0u8; 9];
+                read_exact_interruptible(&mut message, &mut body, shutdown)?;
+                drop(message);
+                if body[0] != 0 {
+                    return Err(invalid_data("invalid Apple SetServerScaling padding"));
+                }
+                let scale = f64::from_be_bytes(
+                    body[1..9]
+                        .try_into()
+                        .map_err(|_| invalid_data("invalid Apple SetServerScaling factor"))?,
+                );
+                if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+                    return Err(invalid_data("invalid Apple SetServerScaling factor"));
+                }
+                // macOS renders the framebuffer at the factor before encoding
+                // it: the client's framebuffer shrinks to it and the layout
+                // reports the applied factor.
+                update_state.scale = scale;
+                update_state.repaint_owed = true;
+                crate::log_info!("rfb: Apple SetServerScaling {scale}");
+                let (_, frame) = store
+                    .latest()
+                    .ok_or_else(|| invalid_data("framebuffer is unavailable"))?;
+                sync_session_size(&mut stream, &mut update_state, &frame, shutdown)?;
+                let (width, height) = update_state.session_size;
+                let layout = apple_layout_for(store, &update_state, apple_current_display)?;
+                write_all_interruptible(&mut stream, &layout, shutdown)?;
+                crate::log_debug!("rfb: sent Apple display layout {width}x{height}");
+                queue_full_refresh(&mut update_state);
+            }
+            APPLE_MSG_SET_DISPLAY => {
+                // type, a combine-all flag, a reserved u16 and a display id.
+                let mut body = [0u8; 7];
+                read_exact_interruptible(&mut message, &mut body, shutdown)?;
+                drop(message);
+                let combine_all = body[0] != 0;
+                if body[1..3] != [0, 0] {
+                    return Err(invalid_data("invalid Apple SetDisplay padding"));
+                }
+                let id = u32::from_be_bytes(
+                    body[3..7]
+                        .try_into()
+                        .map_err(|_| invalid_data("invalid Apple SetDisplay id"))?,
+                );
+                if combine_all {
+                    apple_current_display = u32::MAX;
+                } else if id == 1 {
+                    apple_current_display = id;
+                } else {
+                    return Err(invalid_data(format!(
+                        "Apple SetDisplay named display {id}; this server has display 1"
+                    )));
+                }
+                crate::log_debug!("rfb: Apple SetDisplay current {apple_current_display:#x}");
+                // No layout is sent here: macOS names the selection in the
+                // next layout whenever it reports, and answering at once
+                // starts a report loop with the viewer's re-sent setup.
+            }
             APPLE_MSG_SET_ENCRYPTION if apple_key.is_some() => {
                 let mut header = [0u8; 3];
                 read_exact_interruptible(&mut message, &mut header, shutdown)?;
@@ -895,7 +980,9 @@ fn handle_client(
                 match command {
                     1 => {
                         if apple_record_enabled {
-                            return Err(invalid_data("Apple record rekey is not supported"));
+                            return Err(invalid_data(
+                                "a second Apple record rekey is not supported",
+                            ));
                         }
                         let version = read_u16(&mut message, shutdown)?;
                         let method_count = usize::from(read_u16(&mut message, shutdown)?);
@@ -917,26 +1004,43 @@ fn handle_client(
                             .ok_or_else(|| invalid_data("Apple DH wrap key is unavailable"))?;
                         let (rekey, keys) = wrap_key.create_record_rekey()?;
                         let update = apple_rekey_update(&rekey);
-                        // The rekey itself is the final cleartext server message.
+                        // The rekey goes out as soon as the client asks for it:
+                        // it waits for the rekey before it sends command 2, and
+                        // it is the last cleartext server message.
                         write_all_interruptible(&mut stream, &update, shutdown)?;
                         stream.install_apple_record(keys)?;
                         apple_record_enabled = true;
                         crate::log_info!("rfb: enabled Apple encrypted record output");
                     }
                     2 => {
-                        let version = read_u16(&mut message, shutdown)?;
-                        let enabled = read_u16(&mut message, shutdown)?;
-                        if version != 1 || enabled != 0 {
-                            return Err(invalid_data("invalid Apple SetEncryption input toggle"));
-                        }
+                        // A toggle and a pad. A toggle of 1 means the client
+                        // encrypts everything it sends from here on; any other
+                        // value leaves the client's half in cleartext.
+                        let decrypt_input = read_u16(&mut message, shutdown)? == 1;
+                        let pad = read_u16(&mut message, shutdown)?;
                         drop(message);
+                        if pad != 0 {
+                            return Err(invalid_data("invalid Apple SetEncryption padding"));
+                        }
                         if !apple_record_enabled {
                             return Err(invalid_data(
-                                "Apple input encryption enabled before the record rekey",
+                                "Apple SetEncryption command 2 before command 1",
                             ));
                         }
-                        stream.enable_apple_record_read()?;
-                        crate::log_info!("rfb: enabled Apple encrypted record input");
+                        if decrypt_input {
+                            stream.enable_apple_record_read()?;
+                            crate::log_info!("rfb: enabled Apple encrypted record input");
+                        }
+                        // macOS follows the rekey with a metadata burst, and the
+                        // viewer waits for the display layout before it continues
+                        // its setup. Send it as the first record-layer message,
+                        // before any pixels.
+                        let (width, height) = update_state.session_size;
+                        let layout = apple_layout_for(store, &update_state, apple_current_display)?;
+                        write_all_interruptible(&mut stream, &layout, shutdown)?;
+                        crate::log_debug!("rfb: sent Apple display layout {width}x{height}");
+                        update_state.repaint_owed = true;
+                        queue_full_refresh(&mut update_state);
                     }
                     _ => {
                         return Err(invalid_data(format!(
@@ -960,6 +1064,12 @@ fn handle_client(
 /// Apple RFB 3.889 client message: arm or pause server-push updates.
 const APPLE_MSG_AUTO_FB_UPDATE: u8 = 0x09;
 
+/// Apple RFB 3.889 client message: ask for a server-side framebuffer scale.
+const APPLE_MSG_SET_SERVER_SCALING: u8 = 0x08;
+
+/// Apple RFB 3.889 client message: select the display being sent.
+const APPLE_MSG_SET_DISPLAY: u8 = 0x0d;
+
 /// Apple RFB 3.889 client message: observe or control the session.
 const APPLE_MSG_SET_MODE: u8 = 0x0a;
 
@@ -974,6 +1084,101 @@ const APPLE_MSG_ENCRYPTED_INPUT: u8 = 0x10;
 
 /// Apple RFB 3.889 client message: negotiate the encrypted record layer.
 const APPLE_MSG_SET_ENCRYPTION: u8 = 0x12;
+
+/// Apple RFB 3.889 `AppleDisplayLayout` metadata update: the session's one
+/// display. macOS sends its metadata burst with this right after the rekey,
+/// and the viewer waits for the layout before it continues its setup.
+///
+/// `logical` is the desktop in points and `framebuffer` the pixels the client
+/// addresses: the frame rendered at the applied `SetServerScaling` factor,
+/// which the display record reports as the viewer's scale.
+fn apple_display_layout_update(
+    logical: (u16, u16),
+    framebuffer: (u16, u16),
+    current: u32,
+    viewer_scale: f64,
+) -> io::Result<Vec<u8>> {
+    const LAYOUT_HEAD: usize = 0x14;
+    const LAYOUT_RECORD: usize = 0x38;
+    let mut payload = vec![0u8; LAYOUT_HEAD];
+    payload[0..2].copy_from_slice(&5u16.to_be_bytes());
+    payload[2..4].copy_from_slice(&logical.0.to_be_bytes());
+    payload[4..6].copy_from_slice(&logical.1.to_be_bytes());
+    payload[6..8].copy_from_slice(&framebuffer.0.to_be_bytes());
+    payload[8..10].copy_from_slice(&framebuffer.1.to_be_bytes());
+    // The screen being sent (`0xffffffff` for all of them), the session flags
+    // (bit 2: on console) and the display count.
+    let current_be = current.to_be_bytes();
+    payload[10..14].copy_from_slice(current_be.as_slice());
+    payload[14..18].copy_from_slice(&4u32.to_be_bytes());
+    payload[18..20].copy_from_slice(&1u16.to_be_bytes());
+
+    let mut display = vec![0u8; LAYOUT_RECORD];
+    // Native density and the server-side scale applied to it.
+    display[0x00..0x08].copy_from_slice(&1.0f64.to_be_bytes());
+    display[0x08..0x10].copy_from_slice(&viewer_scale.to_be_bytes());
+    display[0x10..0x14].copy_from_slice(&1u32.to_be_bytes());
+    // Logical and backing bounds as (top, left, bottom, right) edges.
+    display[0x18..0x1a].copy_from_slice(&logical.1.to_be_bytes());
+    display[0x1a..0x1c].copy_from_slice(&logical.0.to_be_bytes());
+    display[0x20..0x22].copy_from_slice(&framebuffer.1.to_be_bytes());
+    display[0x22..0x24].copy_from_slice(&framebuffer.0.to_be_bytes());
+    // Main display, then its pixel format.
+    display[0x24..0x28].copy_from_slice(&1u32.to_be_bytes());
+    display[0x28..0x38].copy_from_slice(&apple_pixel_format());
+    payload.extend_from_slice(&display);
+
+    let mut update = Vec::with_capacity(4 + 8 + 4 + 2 + payload.len());
+    update.extend_from_slice(&[0, 0, 0, 1]); // one rectangle
+    update.extend_from_slice(&[0; 8]); // zero geometry
+    update.extend_from_slice(&0x451u32.to_be_bytes());
+    update.extend_from_slice(
+        &u16::try_from(payload.len())
+            .map_err(|_| invalid_data("Apple display layout exceeds the protocol limit"))?
+            .to_be_bytes(),
+    );
+    update.extend_from_slice(&payload);
+    Ok(update)
+}
+
+/// The layout report for the session's one display, sized as the client
+/// addresses it: the frame rendered at the applied scale.
+fn apple_layout_for(
+    store: &FrameStore,
+    state: &ClientUpdateState,
+    current: u32,
+) -> io::Result<Vec<u8>> {
+    let (_, frame) = store
+        .latest()
+        .ok_or_else(|| invalid_data("framebuffer is unavailable"))?;
+    let logical = (
+        u16::try_from(frame.width).map_err(|_| invalid_data("desktop width exceeds RFB limits"))?,
+        u16::try_from(frame.height)
+            .map_err(|_| invalid_data("desktop height exceeds RFB limits"))?,
+    );
+    let framebuffer = encoding::scaled_size(&frame, state.scale)?;
+    apple_display_layout_update(logical, framebuffer, current, state.scale)
+}
+
+/// The 16-byte RFB pixel format this server announces in ServerInit.
+fn apple_pixel_format() -> [u8; 16] {
+    [32, 24, 0, 1, 0, 0xff, 0, 0xff, 0, 0xff, 16, 8, 0, 0, 0, 0]
+}
+
+/// A layout relabels the client's framebuffer, so the full content follows it
+/// — the update a resize earns — instead of waiting for damage.
+fn queue_full_refresh(update_state: &mut ClientUpdateState) {
+    let (width, height) = update_state.session_size;
+    update_state.pending_update = Some(PendingUpdate {
+        rect: DamageRect {
+            x: 0,
+            y: 0,
+            width: u32::from(width),
+            height: u32::from(height),
+        },
+        full: true,
+    });
+}
 
 fn apple_rekey_update(payload: &[u8; 36]) -> [u8; 52] {
     let mut update = [0u8; 52];
@@ -1028,6 +1233,55 @@ fn write_server_init(
 /// the RFB convention every other server follows. Swap the two bits so the
 /// rest of the pipeline sees standard RFB buttons; the wheel bits are
 /// untouched.
+/// The pointer arrives in the framebuffer's own pixels even where
+/// `SetServerScaling` shrinks the picture: only the picture is rendered at the
+/// factor, never the coordinates.
+fn to_frame_position(x: u16, y: u16, _scale: f64) -> (u16, u16) {
+    (x, y)
+}
+
+/// A client rectangle in the scaled framebuffer mapped back to the
+/// framebuffer's own pixels.
+fn to_frame_rect(rect: DamageRect, scale: f64) -> DamageRect {
+    if scale == 1.0 {
+        return rect;
+    }
+    let map = |value: u32| (f64::from(value) / scale).round() as u32;
+    DamageRect {
+        x: map(rect.x),
+        y: map(rect.y),
+        width: map(rect.width).max(1),
+        height: map(rect.height).max(1),
+    }
+}
+
+/// A client rectangle clamped to the framebuffer it addresses. A resize and
+/// the client's re-sent arming cross in flight, and the larger rectangle of
+/// the two is then served on the region it covers rather than refused.
+fn clamp_damage_rect(
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    framebuffer: (u16, u16),
+) -> io::Result<DamageRect> {
+    if x >= framebuffer.0 || y >= framebuffer.1 || width == 0 || height == 0 {
+        return Err(invalid_data(
+            "requested rectangle is outside the framebuffer",
+        ));
+    }
+    let right = u32::from(x) + u32::from(width);
+    let bottom = u32::from(y) + u32::from(height);
+    let width = right.min(u32::from(framebuffer.0)) - u32::from(x);
+    let height = bottom.min(u32::from(framebuffer.1)) - u32::from(y);
+    Ok(DamageRect {
+        x: u32::from(x),
+        y: u32::from(y),
+        width,
+        height,
+    })
+}
+
 fn map_apple_pointer_mask(mask: u8) -> u8 {
     let right = mask & 0x02 != 0;
     let middle = mask & 0x04 != 0;
@@ -1036,15 +1290,17 @@ fn map_apple_pointer_mask(mask: u8) -> u8 {
 
 /// Bitmap of the Apple RFB 3.889 client message types this server accepts:
 /// type `t` is bit `7 - t % 8` of byte `t / 8`. Message types left out are
-/// never sent by the viewer — notably SetEncryption (0x12) while its
-/// interoperability is unverified, and scroll/gesture (0x17).
+/// never sent by the viewer — notably the scroll/gesture message (0x17).
 fn apple_client_message_bitmap(clipboard_enabled: bool) -> [u8; 16] {
     let mut bitmap = [0u8; 16];
     let mut message_types = vec![
+        APPLE_MSG_SET_SERVER_SCALING,
         APPLE_MSG_AUTO_FB_UPDATE,
         APPLE_MSG_SET_MODE,
+        APPLE_MSG_SET_DISPLAY,
         APPLE_MSG_VIEWER_INFO,
         APPLE_MSG_ENCRYPTED_INPUT,
+        APPLE_MSG_SET_ENCRYPTION,
     ];
     if clipboard_enabled {
         message_types.extend([0x0b, APPLE_MSG_AUTO_PASTEBOARD, 0x1f]);
@@ -1217,7 +1473,7 @@ fn handle_set_encodings(
     stream: &mut (impl Read + Write),
     allowed: Option<&[RfbEncoding]>,
     shutdown: &AtomicBool,
-) -> io::Result<EncodingPreferences> {
+) -> io::Result<(EncodingPreferences, bool)> {
     let mut padding = [0u8; 1];
     read_exact_interruptible(stream, &mut padding, shutdown)?;
 
@@ -1231,7 +1487,15 @@ fn handle_set_encodings(
     let mut encodings = vec![0u8; count as usize * 4];
     read_exact_interruptible(stream, &mut encodings, shutdown)?;
 
-    select_encodings_with_allowlist(&encodings, allowed)
+    // Apple's viewer asks for the display metadata with DisplayInfo (0x44d)
+    // and AppleDisplayLayout (0x451); listing either earns a layout report.
+    let apple_metadata = encodings
+        .chunks_exact(4)
+        .any(|encoding| matches!(encoding, [0, 0, 0x04, 0x4d] | [0, 0, 0x04, 0x51]));
+    Ok((
+        select_encodings_with_allowlist(&encodings, allowed)?,
+        apple_metadata,
+    ))
 }
 
 /// Per-client rate limit for remote clipboard text.
@@ -1363,7 +1627,7 @@ impl Drop for ClientInputGuard<'_> {
     }
 }
 
-fn send_empty_update(stream: &mut (impl Read + Write), shutdown: &AtomicBool) -> io::Result<()> {
+fn send_empty_update(stream: &mut impl Write, shutdown: &AtomicBool) -> io::Result<()> {
     write_all_interruptible(stream, &[0, 0, 0, 0], shutdown)
 }
 
@@ -1459,29 +1723,6 @@ fn send_server_cut_text(
     header[4..8].copy_from_slice(&length.to_be_bytes());
     write_all_interruptible(stream, &header, shutdown)?;
     write_all_interruptible(stream, text, shutdown)
-}
-
-fn validate_rectangle(
-    x: u16,
-    y: u16,
-    width: u16,
-    height: u16,
-    framebuffer_width: u16,
-    framebuffer_height: u16,
-) -> io::Result<()> {
-    if width == 0 || height == 0 {
-        return Err(invalid_data("requested rectangle has zero width or height"));
-    }
-
-    let right = u32::from(x) + u32::from(width);
-    let bottom = u32::from(y) + u32::from(height);
-    if right > u32::from(framebuffer_width) || bottom > u32::from(framebuffer_height) {
-        return Err(invalid_data(
-            "requested rectangle is outside the framebuffer",
-        ));
-    }
-
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1581,7 +1822,7 @@ fn read_exact_interruptible(
 }
 
 fn write_all_interruptible(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     mut buffer: &[u8],
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
@@ -3526,19 +3767,15 @@ mod tests {
         );
         let bitmap = &payload[6..22];
         assert_eq!(
-            bitmap[1], 0x70,
-            "SetMode, AutoFrameBufferUpdate, and Apple fetch accepted"
+            bitmap[1], 0xf4,
+            "SetServerScaling, SetMode, AutoFrameBufferUpdate, SetDisplay, and Apple fetch accepted"
         );
         assert_eq!(
-            bitmap[2], 0x84,
-            "EncryptedInputEvent and Apple clipboard accepted"
+            bitmap[2], 0xa4,
+            "EncryptedInputEvent, SetEncryption, and Apple clipboard accepted"
         );
         assert_eq!(bitmap[3], 0x01, "Apple pasteboard archive accepted");
-        assert_eq!(
-            bitmap[2] & 0x20,
-            0,
-            "SetEncryption remains unadvertised pending live verification"
-        );
+        assert_ne!(bitmap[2] & 0x20, 0, "SetEncryption is accepted");
         assert_eq!(bitmap[4], 0x40, "ViewerInfo accepted");
         assert_eq!(&payload[22..], b"test");
 
@@ -3611,7 +3848,7 @@ mod tests {
         use aes::Aes128;
         use aes::cipher::{BlockCipherDecrypt, KeyInit};
 
-        let (address, server, _store, mut input_rx, _clipboard_rx, _clipboard_tx) =
+        let (address, server, store, mut input_rx, _clipboard_rx, _clipboard_tx) =
             spawn_apple_server(64, 32, true);
         let (mut client, login_key) = drive_apple_prelude(address, true);
 
@@ -3620,7 +3857,8 @@ mod tests {
             .write_all(&[0x12, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1])
             .unwrap();
 
-        // The one-rectangle rekey is the final cleartext server message.
+        // The one-rectangle rekey answers command 1 at once: the client waits
+        // for it before it sends command 2.
         let mut rekey_update = [0u8; 52];
         client.read_exact(&mut rekey_update).unwrap();
         assert_eq!(&rekey_update[..4], &[0, 0, 0, 1]);
@@ -3642,9 +3880,69 @@ mod tests {
         let mut client_reader = AppleRecordLayer::new(AppleRecordKeys::new(record_key, record_iv));
         client_reader.enable_read().unwrap();
 
-        // The client's input toggle remains in the cleartext prelude. After it,
-        // its RFB messages arrive as encrypted records.
+        // The input toggle ends the client's cleartext prelude; after it, its
+        // RFB messages arrive as encrypted records.
         client.write_all(&[0x12, 0, 0, 2, 0, 1, 0, 0]).unwrap();
+
+        // The first record-layer message is the display layout, which the
+        // viewer waits for before it continues its setup.
+        let mut layout = vec![0u8; 94];
+        client_reader.read(&mut client, &mut layout).unwrap();
+        assert_eq!(&layout[..4], &[0, 0, 0, 1], "one rectangle");
+        assert_eq!(&layout[4..12], &[0; 8], "zero geometry");
+        assert_eq!(
+            &layout[12..16],
+            &0x451u32.to_be_bytes(),
+            "AppleDisplayLayout"
+        );
+        assert_eq!(&layout[16..18], &76u16.to_be_bytes(), "layout length");
+        assert_eq!(&layout[18..20], &5u16.to_be_bytes(), "layout version");
+        assert_eq!(&layout[20..24], &[0, 64, 0, 32], "desktop size in points");
+        assert_eq!(
+            &layout[24..28],
+            &[0, 64, 0, 32],
+            "framebuffer size in pixels"
+        );
+        assert_eq!(
+            &layout[28..32],
+            &1u32.to_be_bytes(),
+            "the screen being sent"
+        );
+        assert_eq!(&layout[32..36], &4u32.to_be_bytes(), "on console");
+        assert_eq!(&layout[36..38], &1u16.to_be_bytes(), "one display");
+
+        // The layout earns the full content of the framebuffer, pushed as the
+        // first update of the record layer without waiting to be armed. One
+        // record carries the whole raw 64x32 update.
+        let mut first_frame = vec![0u8; 4 + 12 + 64 * 32 * 4];
+        client_reader.read(&mut client, &mut first_frame).unwrap();
+        assert_eq!(
+            &first_frame[..4],
+            &[0, 0, 0, 1],
+            "the first frame follows the layout"
+        );
+
+        // SetServerScaling is answered with a layout reporting the applied
+        // factor, exactly as macOS confirms it.
+        let mut scale = vec![0x08, 0x00];
+        scale.extend_from_slice(&1.0f64.to_be_bytes());
+        let mut wire = std::io::Cursor::new(Vec::new());
+        client_writer.write(&mut wire, &scale).unwrap();
+        client.write_all(&wire.into_inner()).unwrap();
+        let mut reply = vec![0u8; 94];
+        client_reader.read(&mut client, &mut reply).unwrap();
+        assert_eq!(&reply[..4], &[0, 0, 0, 1]);
+        assert_eq!(
+            &reply[12..16],
+            &0x451u32.to_be_bytes(),
+            "the layout answers SetServerScaling"
+        );
+        assert_eq!(
+            &reply[46..54],
+            &1.0f64.to_be_bytes(),
+            "the applied scale is 1"
+        );
+
         let mut arm = vec![0x09, 0, 0, 1];
         arm.extend_from_slice(&0u32.to_be_bytes());
         arm.extend_from_slice(&0u16.to_be_bytes());
@@ -3655,7 +3953,10 @@ mod tests {
         client_writer.write(&mut wire, &arm).unwrap();
         client.write_all(&wire.into_inner()).unwrap();
 
-        // The initial push arrives under the newly installed server record key.
+        // The armed push carries the next damage under the record key.
+        store.publish(Arc::new(
+            Frame::new(64, 32, vec![0x55; 64 * 32 * 4]).unwrap(),
+        ));
         let mut update_header = [0u8; 4];
         client_reader.read(&mut client, &mut update_header).unwrap();
         assert_eq!(update_header, [0, 0, 0, 1]);
@@ -3671,6 +3972,100 @@ mod tests {
             Some(ClientEvent::Pointer {
                 x: 12,
                 y: 34,
+                buttons: 0,
+            })
+        );
+
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn apple_set_server_scaling_renders_the_framebuffer_at_the_factor() {
+        use aes::Aes128;
+        use aes::cipher::{BlockCipherDecrypt, KeyInit};
+
+        let (address, server, _store, mut input_rx, _clipboard_rx, _clipboard_tx) =
+            spawn_apple_server(64, 32, true);
+        let (mut client, login_key) = drive_apple_prelude(address, true);
+
+        client
+            .write_all(&[0x12, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1])
+            .unwrap();
+        let mut rekey_update = [0u8; 52];
+        client.read_exact(&mut rekey_update).unwrap();
+        let wrapping_cipher = Aes128::new_from_slice(&login_key).unwrap();
+        let mut record_key: [u8; 16] = rekey_update[20..36].try_into().unwrap();
+        let mut record_iv: [u8; 16] = rekey_update[36..52].try_into().unwrap();
+        wrapping_cipher.decrypt_block((&mut record_key).into());
+        wrapping_cipher.decrypt_block((&mut record_iv).into());
+        let mut client_writer = AppleRecordLayer::new(AppleRecordKeys::new(record_key, record_iv));
+        let mut client_reader = AppleRecordLayer::new(AppleRecordKeys::new(record_key, record_iv));
+        client_reader.enable_read().unwrap();
+
+        client.write_all(&[0x12, 0, 0, 2, 0, 1, 0, 0]).unwrap();
+        // The metadata burst: the layout, then the full frame at 1:1, each in
+        // its own record.
+        let mut burst_layout = vec![0u8; 94];
+        client_reader.read(&mut client, &mut burst_layout).unwrap();
+        let mut burst_frame = vec![0u8; 4 + 12 + 64 * 32 * 4];
+        client_reader.read(&mut client, &mut burst_frame).unwrap();
+
+        // The client accepts DesktopSize: a scale change resizes the
+        // framebuffer it addresses.
+        let mut wire = std::io::Cursor::new(Vec::new());
+        client_writer
+            .write(
+                &mut wire,
+                &[
+                    0x02, 0x00, 0x00, 0x02, 0xff, 0xff, 0xff, 0x21, 0x00, 0x00, 0x00, 0x00,
+                ],
+            )
+            .unwrap();
+        client.write_all(&wire.into_inner()).unwrap();
+
+        // SetServerScaling 0.5 renders the framebuffer at 32x16.
+        let mut scale = vec![0x08, 0x00];
+        scale.extend_from_slice(&0.5f64.to_be_bytes());
+        let mut wire = std::io::Cursor::new(Vec::new());
+        client_writer.write(&mut wire, &scale).unwrap();
+        client.write_all(&wire.into_inner()).unwrap();
+
+        // A DesktopSize resize and the layout reporting the applied factor.
+        let mut resize = [0u8; 16];
+        client_reader.read(&mut client, &mut resize).unwrap();
+        assert_eq!(&resize[..4], &[0, 0, 0, 1]);
+        assert_eq!(&resize[8..10], &32u16.to_be_bytes(), "scaled width");
+        assert_eq!(&resize[10..12], &16u16.to_be_bytes(), "scaled height");
+        let mut layout = vec![0u8; 94];
+        client_reader.read(&mut client, &mut layout).unwrap();
+        assert_eq!(
+            &layout[20..24],
+            &[0, 64, 0, 32],
+            "the desktop stays in points"
+        );
+        assert_eq!(
+            &layout[24..28],
+            &[0, 32, 0, 16],
+            "the framebuffer is scaled"
+        );
+        assert_eq!(
+            &layout[46..54],
+            &0.5f64.to_be_bytes(),
+            "the layout reports the applied factor"
+        );
+
+        // The pointer keeps addressing the framebuffer's own pixels even
+        // where the picture is scaled.
+        let pointer = [5, 0, 0, 10, 0, 6];
+        let mut wire = std::io::Cursor::new(Vec::new());
+        client_writer.write(&mut wire, &pointer).unwrap();
+        client.write_all(&wire.into_inner()).unwrap();
+        assert_eq!(
+            input_rx.blocking_recv(),
+            Some(ClientEvent::Pointer {
+                x: 10,
+                y: 6,
                 buttons: 0,
             })
         );

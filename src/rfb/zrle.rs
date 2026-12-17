@@ -19,7 +19,7 @@
 //! or raw (0). Runs may continue from one tile row to the next, as the
 //! protocol allows.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
 
 use crate::framebuffer::DamageRect;
@@ -45,7 +45,7 @@ struct TileJob {
 const MIN_TILES_PER_WORKER: usize = 16;
 
 pub(super) fn send_zrle_rectangle(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     view: &FrameView<'_>,
     rectangle: DamageRect,
     pixel_format: PixelFormat,

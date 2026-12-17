@@ -32,14 +32,18 @@ use super::tight::{MAX_TIGHT_WIDTH, TightState, send_tight_rectangle};
 use super::zrle::send_zrle_rectangle;
 use super::{
     INITIAL_FRAME_TIMEOUT, WAIT_SLICE, invalid_data, read_u8, read_u16, send_empty_update,
-    shutdown_error, validate_rectangle, write_all_interruptible,
+    shutdown_error, write_all_interruptible,
 };
 
 const ENCODING_COPY_RECT: i32 = 1;
 
 const ENCODING_ZLIB: i32 = 6;
 
-const ENCODING_POINTER_POS: i32 = -232;
+pub(super) const ENCODING_POINTER_POS: i32 = -232;
+
+/// Apple's `CursorPos` (0x44c), which carries the pointer position the same
+/// way in the rectangle header.
+const ENCODING_APPLE_CURSOR_POS: i32 = 0x44c;
 
 const ENCODING_RICH_CURSOR: i32 = -239;
 
@@ -167,6 +171,16 @@ pub(super) struct ClientUpdateState {
     /// allows one immediately. Cleared when the framebuffer is invalidated
     /// by a desktop resize, which only the compositor can cause.
     pub(super) full_refresh_allowed_at: Option<Instant>,
+    /// Whether the client's canvas was cleared or relabelled since the last
+    /// full repaint — by a pixel format change, a scale report or a layout.
+    /// Whatever update is next then carries the full content instead of
+    /// damage: the relabel is followed by the client's re-sent arming, which
+    /// is where the repaint lands after its setup burst.
+    pub(super) repaint_owed: bool,
+    /// The factor `SetServerScaling` last applied: the framebuffer is
+    /// rendered at it before encoding, and the client's rectangles, cursor
+    /// and pointer arrive in the scaled framebuffer's pixels.
+    pub(super) scale: f64,
     /// Apple RFB 3.889 push updates armed by `AutoFrameBufferUpdate`.
     pub(super) armed: Option<ArmedPush>,
     pub(super) zrle_compressor: StreamCompressor,
@@ -176,6 +190,9 @@ pub(super) struct ClientUpdateState {
     pub(super) cursor_enabled: bool,
     pub(super) rich_cursor_enabled: bool,
     pub(super) pointer_pos_enabled: bool,
+    /// The pseudo-encoding the pointer position rectangle carries: RFB's own
+    /// or Apple's `CursorPos`, whichever the client listed.
+    pub(super) pointer_pos_encoding: i32,
     pub(super) cursor_snapshot: crate::cursor::CursorSnapshot,
     pub(super) sent_cursor_shape_sequence: u64,
     pub(super) sent_cursor_position_sequence: u64,
@@ -193,7 +210,9 @@ pub(super) struct EncodingPreferences {
     pub(super) preferred: Encoding,
     pub(super) copy_rect: bool,
     pub(super) rich_cursor: bool,
-    pub(super) pointer_pos: bool,
+    /// The pointer position pseudo-encoding the client listed: RFB's own or
+    /// Apple's `CursorPos`. `None` when it listed neither.
+    pub(super) pointer_pos: Option<i32>,
     pub(super) desktop_size: bool,
     /// JPEG quality hint 0-9 (9 is highest) from the quality pseudo-encodings.
     pub(super) jpeg_quality: Option<u8>,
@@ -214,7 +233,7 @@ pub(super) fn select_encodings_with_allowlist(
     let mut preferred = None;
     let mut copy_rect = false;
     let mut rich_cursor = false;
-    let mut pointer_pos = false;
+    let mut pointer_pos = None;
     let mut desktop_size = false;
     let mut jpeg_quality = None;
     let mut compression_level = None;
@@ -224,8 +243,8 @@ pub(super) fn select_encodings_with_allowlist(
             rich_cursor = true;
             continue;
         }
-        if value == ENCODING_POINTER_POS {
-            pointer_pos = true;
+        if value == ENCODING_POINTER_POS || value == ENCODING_APPLE_CURSOR_POS {
+            pointer_pos = Some(value);
             continue;
         }
         if value == ENCODING_DESKTOP_SIZE {
@@ -308,14 +327,11 @@ pub(super) fn handle_update_request(
     let rectangle_height = read_u16(stream, shutdown)?;
 
     let (width, height) = state.session_size;
-    validate_rectangle(x, y, rectangle_width, rectangle_height, width, height)?;
-
-    let requested = DamageRect {
-        x: u32::from(x),
-        y: u32::from(y),
-        width: u32::from(rectangle_width),
-        height: u32::from(rectangle_height),
-    };
+    let requested =
+        crate::rfb::clamp_damage_rect(x, y, rectangle_width, rectangle_height, (width, height))?;
+    // The request is in the scaled framebuffer the client addresses; the
+    // damage it covers is in the frame's own pixels.
+    let requested = crate::rfb::to_frame_rect(requested, state.scale);
 
     if state.pending_update.take().is_some() {
         // A client should normally wait for its outstanding incremental
@@ -354,13 +370,14 @@ pub(super) fn handle_update_request(
 /// requests are paced by the encode time as well. [`sync_session_size`] clears
 /// the limit again when the framebuffer changed and the client re-requests.
 fn service_full_refresh(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     store: &FrameStore,
     state: &mut ClientUpdateState,
     requested: DamageRect,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
     state.full_refresh_allowed_at = Some(Instant::now() + FULL_REFRESH_INTERVAL);
+    state.repaint_owed = false;
 
     let changes = match store.changes_since(state.last_sequence) {
         Some(changes) => changes,
@@ -408,7 +425,7 @@ fn service_full_refresh(
 }
 
 pub(super) fn service_pending_update(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     store: &FrameStore,
     state: &mut ClientUpdateState,
     shutdown: &AtomicBool,
@@ -432,6 +449,14 @@ pub(super) fn service_pending_update(
         return service_full_refresh(stream, store, state, pending.rect, shutdown);
     }
     let requested = pending.rect;
+    // The client's canvas was relabelled or cleared since the last full
+    // repaint: whatever update is next carries the full content instead of
+    // damage, and the client's re-sent arming is what lands it after its
+    // setup burst. An owed repaint is not paced by the full-refresh interval.
+    if state.repaint_owed {
+        state.pending_update = None;
+        return service_full_refresh(stream, store, state, requested, shutdown);
+    }
 
     let changed_frame = if let Some(changes) = store.changes_since(state.last_sequence) {
         if sync_session_size(stream, state, &changes.frame, shutdown)? {
@@ -540,18 +565,66 @@ fn wait_for_frame(
 
 /// Send a DesktopSize pseudo-rectangle announcing a new framebuffer size.
 fn send_desktop_size(
-    stream: &mut (impl Read + Write),
+    socket: &mut impl Write,
     size: (u16, u16),
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
-    let mut header = [0u8; 4];
-    header[2..4].copy_from_slice(&1u16.to_be_bytes());
-    write_all_interruptible(stream, &header, shutdown)?;
-    let mut rectangle = [0u8; 12];
-    rectangle[4..6].copy_from_slice(&size.0.to_be_bytes());
-    rectangle[6..8].copy_from_slice(&size.1.to_be_bytes());
-    rectangle[8..12].copy_from_slice(&ENCODING_DESKTOP_SIZE.to_be_bytes());
-    write_all_interruptible(stream, &rectangle, shutdown)
+    // One message, framed in one write: the header and the rectangle that
+    // follows it travel in the same record.
+    let mut message = [0u8; 16];
+    message[2..4].copy_from_slice(&1u16.to_be_bytes());
+    message[8..10].copy_from_slice(&size.0.to_be_bytes());
+    message[10..12].copy_from_slice(&size.1.to_be_bytes());
+    message[12..16].copy_from_slice(&ENCODING_DESKTOP_SIZE.to_be_bytes());
+    write_all_interruptible(socket, &message, shutdown)
+}
+
+/// The framebuffer the client sees: the frame's size rendered at the applied
+/// `SetServerScaling` factor.
+pub(super) fn scaled_size(frame: &Frame, scale: f64) -> io::Result<(u16, u16)> {
+    let width = (f64::from(frame.width) * scale).round();
+    let height = (f64::from(frame.height) * scale).round();
+    let width = u16::try_from(width as u32)
+        .map_err(|_| invalid_data("scaled framebuffer width exceeds RFB limits"))?;
+    let height = u16::try_from(height as u32)
+        .map_err(|_| invalid_data("scaled framebuffer height exceeds RFB limits"))?;
+    if width == 0 || height == 0 {
+        return Err(invalid_data("scaled framebuffer is empty"));
+    }
+    Ok((width, height))
+}
+
+/// A rectangle in the scaled framebuffer the client addresses.
+fn scale_rect(rect: DamageRect, scale: f64) -> DamageRect {
+    let scale_edge = |value: u32| ((f64::from(value) * scale).round() as u32).max(1);
+    let x = (f64::from(rect.x) * scale).round() as u32;
+    let y = (f64::from(rect.y) * scale).round() as u32;
+    let right = (f64::from(rect.x.saturating_add(rect.width)) * scale).round() as u32;
+    let bottom = (f64::from(rect.y.saturating_add(rect.height)) * scale).round() as u32;
+    DamageRect {
+        x,
+        y,
+        width: scale_edge(rect.width).min(right.saturating_sub(x).max(1)),
+        height: scale_edge(rect.height).min(bottom.saturating_sub(y).max(1)),
+    }
+}
+
+/// The frame rendered at the applied scale, with the cursor composited into it
+/// the way [`FrameView`] composes the unscaled one.
+fn scaled_frame(view: &FrameView<'_>, scale: f64) -> io::Result<Frame> {
+    let (width, height) = scaled_size(view.frame, scale)?;
+    let mut pixels = vec![0u8; usize::from(width) * usize::from(height) * 4];
+    for y in 0..usize::from(height) {
+        let source_y = ((y as f64) / scale) as u32;
+        for x in 0..usize::from(width) {
+            let source_x = ((x as f64) / scale) as u32;
+            let bgra = view.pixel(source_x, source_y)?;
+            let at = (y * usize::from(width) + x) * 4;
+            pixels[at..at + 4].copy_from_slice(&bgra);
+        }
+    }
+    Frame::new(u32::from(width), u32::from(height), pixels)
+        .map_err(|error| invalid_data(error.to_string()))
 }
 
 /// Announce a framebuffer resize to the client when the frame no longer
@@ -561,15 +634,14 @@ fn send_desktop_size(
 /// dropped and the caller must not reuse damage accumulated for the old
 /// size. Returns `true` when a resize was announced.
 pub(super) fn sync_session_size(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     state: &mut ClientUpdateState,
     frame: &Frame,
     shutdown: &AtomicBool,
 ) -> io::Result<bool> {
-    let size = match (u16::try_from(frame.width), u16::try_from(frame.height)) {
-        (Ok(width), Ok(height)) => (width, height),
-        _ => return Err(invalid_data("framebuffer size exceeds RFB limits")),
-    };
+    // The client addresses the scaled framebuffer: that is the size it is
+    // told about and the size its rectangles arrive in.
+    let size = scaled_size(frame, state.scale)?;
     if size == state.session_size {
         return Ok(false);
     }
@@ -589,6 +661,10 @@ pub(super) fn sync_session_size(
     // cause a resize, so the rate limit resets with it.
     state.pending_update = None;
     state.full_refresh_allowed_at = None;
+    // The resized canvas has no cursor on it: the shape and position are sent
+    // again with the repaint the relabel earns.
+    state.sent_cursor_shape_sequence = 0;
+    state.sent_cursor_position_sequence = 0;
     Ok(true)
 }
 
@@ -618,12 +694,17 @@ fn split_tight_rectangles(rectangles: &[DamageRect]) -> std::borrow::Cow<'_, [Da
 }
 
 pub(super) fn send_update(
-    stream: &mut (impl Read + Write),
+    socket: &mut impl Write,
     frame: &Frame,
     rectangles: &[DamageRect],
     state: &mut ClientUpdateState,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
+    // One RFB message per Apple record: the update is assembled whole and
+    // framed in one write, so a message can span records only as consecutive
+    // full records, the way macOS sends its own large messages.
+    let mut message = Vec::new();
+    let stream = &mut message;
     let frame_width = frame.width as usize;
     let frame_height = frame.height as usize;
     if rectangles.len() > MAX_UPDATE_RECTS {
@@ -665,6 +746,19 @@ pub(super) fn send_update(
         },
     );
     let shadow_enabled = state.copy_rect_enabled && !embed;
+    // SetServerScaling: the client addresses the frame rendered at the
+    // applied factor. The pixels come from a scaled view and the rectangles
+    // are translated to it, while the CopyRect shadow and the copy-source
+    // search stay in the framebuffer's own pixels.
+    let scaled;
+    let scaled_view;
+    let encode_view: &FrameView<'_> = if state.scale == 1.0 {
+        &view
+    } else {
+        scaled = scaled_frame(&view, state.scale)?;
+        scaled_view = FrameView::new(&scaled, None);
+        &scaled_view
+    };
 
     let rectangle_count =
         rectangles.len() + usize::from(send_cursor) + usize::from(send_pointer_pos);
@@ -696,11 +790,14 @@ pub(super) fn send_update(
             return Err(invalid_data("rectangle is outside the framebuffer"));
         }
 
-        let x = u16::try_from(rect.x).map_err(|_| invalid_data("rectangle x exceeds RFB limit"))?;
-        let y = u16::try_from(rect.y).map_err(|_| invalid_data("rectangle y exceeds RFB limit"))?;
-        let width = u16::try_from(rect.width)
+        let encode_rect = scale_rect(*rect, state.scale);
+        let x = u16::try_from(encode_rect.x)
+            .map_err(|_| invalid_data("rectangle x exceeds RFB limit"))?;
+        let y = u16::try_from(encode_rect.y)
+            .map_err(|_| invalid_data("rectangle y exceeds RFB limit"))?;
+        let width = u16::try_from(encode_rect.width)
             .map_err(|_| invalid_data("rectangle width exceeds RFB limit"))?;
-        let height = u16::try_from(rect.height)
+        let height = u16::try_from(encode_rect.height)
             .map_err(|_| invalid_data("rectangle height exceeds RFB limit"))?;
 
         let copy_source = if shadow_enabled {
@@ -708,6 +805,23 @@ pub(super) fn send_update(
                 .client_pixels
                 .as_deref()
                 .and_then(|shadow| find_copy_source(&view, shadow, *rect, state.pixel_format))
+                .map(|(source_x, source_y)| {
+                    let scaled_source = scale_rect(
+                        DamageRect {
+                            x: u32::from(source_x),
+                            y: u32::from(source_y),
+                            width: 1,
+                            height: 1,
+                        },
+                        state.scale,
+                    );
+                    let x = u16::try_from(scaled_source.x)
+                        .map_err(|_| invalid_data("copy source exceeds RFB limits"))?;
+                    let y = u16::try_from(scaled_source.y)
+                        .map_err(|_| invalid_data("copy source exceeds RFB limits"))?;
+                    Ok::<_, io::Error>((x, y))
+                })
+                .transpose()?
         } else {
             None
         };
@@ -734,7 +848,13 @@ pub(super) fn send_update(
         }
 
         if state.encoding == Encoding::Hextile {
-            send_hextile_rectangle(stream, &view, *rect, state.pixel_format, shutdown)?;
+            send_hextile_rectangle(
+                stream,
+                encode_view,
+                encode_rect,
+                state.pixel_format,
+                shutdown,
+            )?;
             if shadow_enabled {
                 update_client_shadow(&view, *rect, state.pixel_format, &mut state.client_pixels)?;
             }
@@ -744,8 +864,8 @@ pub(super) fn send_update(
         if state.encoding == Encoding::Zrle {
             send_zrle_rectangle(
                 stream,
-                &view,
-                *rect,
+                encode_view,
+                encode_rect,
                 state.pixel_format,
                 &mut state.zrle_compressor,
                 shutdown,
@@ -759,8 +879,8 @@ pub(super) fn send_update(
         if state.encoding == Encoding::Zlib {
             send_zlib_rectangle(
                 stream,
-                &view,
-                *rect,
+                encode_view,
+                encode_rect,
                 state.pixel_format,
                 &mut state.zlib_compressor,
                 shutdown,
@@ -774,8 +894,8 @@ pub(super) fn send_update(
         if state.encoding == Encoding::Tight {
             send_tight_rectangle(
                 stream,
-                &view,
-                *rect,
+                encode_view,
+                encode_rect,
                 state.pixel_format,
                 &mut state.tight,
                 shutdown,
@@ -786,7 +906,13 @@ pub(super) fn send_update(
             continue;
         }
 
-        send_raw_rectangle(stream, &view, *rect, state.pixel_format, shutdown)?;
+        send_raw_rectangle(
+            stream,
+            encode_view,
+            encode_rect,
+            state.pixel_format,
+            shutdown,
+        )?;
         if shadow_enabled {
             update_client_shadow(&view, *rect, state.pixel_format, &mut state.client_pixels)?;
         }
@@ -794,23 +920,94 @@ pub(super) fn send_update(
 
     if send_cursor {
         if let Some(shape) = state.cursor_snapshot.shape.as_deref() {
-            send_rich_cursor(stream, shape, state.pixel_format, shutdown)?;
+            let scaled_shape;
+            let shape = if state.scale == 1.0 {
+                shape
+            } else {
+                scaled_shape = scaled_cursor_shape(shape, state.scale)?;
+                &scaled_shape
+            };
+            let position = state
+                .cursor_snapshot
+                .position
+                .map(|(x, y)| {
+                    let scaled = scale_rect(
+                        DamageRect {
+                            x: x.max(0) as u32,
+                            y: y.max(0) as u32,
+                            width: 1,
+                            height: 1,
+                        },
+                        state.scale,
+                    );
+                    (scaled.x as i32, scaled.y as i32)
+                })
+                .unwrap_or((0, 0));
+            send_rich_cursor(stream, shape, position, state.pixel_format, shutdown)?;
             state.sent_cursor_shape_sequence = state.cursor_snapshot.shape_sequence;
         }
     }
     if send_pointer_pos {
         if let Some(position) = state.cursor_snapshot.position {
-            send_pointer_position(stream, position, frame.width, frame.height, shutdown)?;
+            let scaled_position = scale_rect(
+                DamageRect {
+                    x: position.0.max(0) as u32,
+                    y: position.1.max(0) as u32,
+                    width: 1,
+                    height: 1,
+                },
+                state.scale,
+            );
+            let (encode_width, encode_height) = scaled_size(frame, state.scale)?;
+            send_pointer_position(
+                stream,
+                (scaled_position.x as i32, scaled_position.y as i32),
+                u32::from(encode_width),
+                u32::from(encode_height),
+                state.pointer_pos_encoding,
+                shutdown,
+            )?;
             state.sent_cursor_position_sequence = state.cursor_snapshot.position_sequence;
         }
     }
 
-    Ok(())
+    write_all_interruptible(socket, &message, shutdown)
+}
+
+/// The cursor shape as the scaled framebuffer carries it.
+fn scaled_cursor_shape(
+    shape: &crate::cursor::CursorShape,
+    scale: f64,
+) -> io::Result<crate::cursor::CursorShape> {
+    let width = ((f64::from(shape.width) * scale).round() as u16).max(1);
+    let height = ((f64::from(shape.height) * scale).round() as u16).max(1);
+    let mut pixels = vec![0u8; usize::from(width) * usize::from(height) * 4];
+    for y in 0..usize::from(height) {
+        let source_y = ((y as f64) / scale) as usize;
+        for x in 0..usize::from(width) {
+            let source_x = ((x as f64) / scale) as usize;
+            let source = (source_y.min(usize::from(shape.height) - 1) * usize::from(shape.width)
+                + source_x.min(usize::from(shape.width) - 1))
+                * 4;
+            let at = (y * usize::from(width) + x) * 4;
+            pixels[at..at + 4].copy_from_slice(&shape.pixels[source..source + 4]);
+        }
+    }
+    Ok(crate::cursor::CursorShape {
+        width,
+        height,
+        hotspot: (
+            ((f64::from(shape.hotspot.0) * scale).round() as u16).min(width - 1),
+            ((f64::from(shape.hotspot.1) * scale).round() as u16).min(height - 1),
+        ),
+        pixels: std::sync::Arc::new(pixels),
+    })
 }
 
 fn send_rich_cursor(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     shape: &crate::cursor::CursorShape,
+    position: (i32, i32),
     pixel_format: PixelFormat,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
@@ -827,9 +1024,16 @@ fn send_rich_cursor(
     {
         return Err(invalid_data("cursor shape is invalid or too large"));
     }
+    // The pseudo-rectangle names the cursor image's top-left pixel: the
+    // pointer position less the shape's hotspot. The pointer position itself
+    // travels in the CursorPos rectangle.
     let mut header = [0u8; 12];
-    header[0..2].copy_from_slice(&shape.hotspot.0.to_be_bytes());
-    header[2..4].copy_from_slice(&shape.hotspot.1.to_be_bytes());
+    header[0..2].copy_from_slice(
+        &(position.0.saturating_sub(i32::from(shape.hotspot.0)).max(0) as u16).to_be_bytes(),
+    );
+    header[2..4].copy_from_slice(
+        &(position.1.saturating_sub(i32::from(shape.hotspot.1)).max(0) as u16).to_be_bytes(),
+    );
     header[4..6].copy_from_slice(&shape.width.to_be_bytes());
     header[6..8].copy_from_slice(&shape.height.to_be_bytes());
     header[8..12].copy_from_slice(&ENCODING_RICH_CURSOR.to_be_bytes());
@@ -857,10 +1061,11 @@ fn send_rich_cursor(
 }
 
 fn send_pointer_position(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     position: (i32, i32),
     framebuffer_width: u32,
     framebuffer_height: u32,
+    encoding: i32,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
     if framebuffer_width == 0 || framebuffer_height == 0 {
@@ -873,12 +1078,12 @@ fn send_pointer_position(
     header[2..4].copy_from_slice(&y.to_be_bytes());
     header[4..6].copy_from_slice(&0u16.to_be_bytes());
     header[6..8].copy_from_slice(&0u16.to_be_bytes());
-    header[8..12].copy_from_slice(&ENCODING_POINTER_POS.to_be_bytes());
+    header[8..12].copy_from_slice(&encoding.to_be_bytes());
     write_all_interruptible(stream, &header, shutdown)
 }
 
 fn send_raw_rectangle(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     view: &FrameView<'_>,
     rectangle: DamageRect,
     pixel_format: PixelFormat,
@@ -1247,7 +1452,7 @@ fn encode_pixel_rows(
 }
 
 fn send_zlib_rectangle(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     view: &FrameView<'_>,
     rectangle: DamageRect,
     pixel_format: PixelFormat,
@@ -1568,6 +1773,8 @@ pub(crate) fn test_update_state(encoding: Encoding, copy_rect_enabled: bool) -> 
         pending_damage: Vec::new(),
         pending_update: None,
         full_refresh_allowed_at: None,
+        repaint_owed: false,
+        scale: 1.0,
         zrle_compressor: StreamCompressor::new(Compression::default()),
         zlib_compressor: StreamCompressor::new(Compression::default()),
         tight: TightState::new(1),
@@ -1575,6 +1782,7 @@ pub(crate) fn test_update_state(encoding: Encoding, copy_rect_enabled: bool) -> 
         cursor_enabled: false,
         rich_cursor_enabled: false,
         pointer_pos_enabled: false,
+        pointer_pos_encoding: ENCODING_POINTER_POS,
         cursor_snapshot: crate::cursor::CursorSnapshot::default(),
         sent_cursor_shape_sequence: 0,
         sent_cursor_position_sequence: 0,
@@ -1597,9 +1805,18 @@ mod tests {
 
     #[test]
     fn rejects_zero_sized_rectangles() {
-        assert!(validate_rectangle(0, 0, 0, 1, 10, 10).is_err());
-        assert!(validate_rectangle(0, 0, 11, 1, 10, 10).is_err());
-        assert!(validate_rectangle(0, 0, 10, 10, 10, 10).is_ok());
+        assert!(crate::rfb::clamp_damage_rect(0, 0, 0, 1, (10, 10)).is_err());
+        assert!(crate::rfb::clamp_damage_rect(11, 0, 1, 1, (10, 10)).is_err());
+        let clamped = crate::rfb::clamp_damage_rect(0, 0, 11, 10, (10, 10)).unwrap();
+        assert_eq!(
+            clamped,
+            crate::framebuffer::DamageRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10
+            }
+        );
     }
 
     #[test]
@@ -1870,7 +2087,7 @@ mod tests {
                 preferred: Encoding::Zlib,
                 copy_rect: true,
                 rich_cursor: false,
-                pointer_pos: false,
+                pointer_pos: None,
                 desktop_size: false,
                 jpeg_quality: None,
                 compression_level: None,
@@ -1883,7 +2100,7 @@ mod tests {
                 preferred: Encoding::Raw,
                 copy_rect: false,
                 rich_cursor: false,
-                pointer_pos: false,
+                pointer_pos: None,
                 desktop_size: false,
                 jpeg_quality: None,
                 compression_level: None,
@@ -1935,7 +2152,7 @@ mod tests {
         let selected = select_encodings(&offered).unwrap();
         assert_eq!(selected.preferred, Encoding::Raw);
         assert!(selected.rich_cursor);
-        assert!(selected.pointer_pos);
+        assert!(selected.pointer_pos.is_some());
     }
 
     #[test]
@@ -1971,7 +2188,11 @@ mod tests {
         let output = output.into_inner();
         assert_eq!(&output[..4], &[0, 0, 0, 2]);
         let cursor_rect = &output[4..16];
-        assert_eq!(&cursor_rect[..8], &[0, 1, 0, 0, 0, 2, 0, 1]);
+        assert_eq!(
+            &cursor_rect[..8],
+            &[0, 0, 0, 0, 0, 2, 0, 1],
+            "the rect names the cursor image's top-left pixel"
+        );
         assert_eq!(
             i32::from_be_bytes(cursor_rect[8..12].try_into().unwrap()),
             ENCODING_RICH_CURSOR

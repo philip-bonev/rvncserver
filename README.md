@@ -269,12 +269,17 @@ advertises Apple's non-standard `RFB 003.889` version and SecurityType 30.
 The server implements Apple's extended ServerInit, push framebuffer updates,
 session mode messages, and DH-key-encrypted keyboard/pointer input. Apple
 button-mask bits 2 and 3 are translated to the RFB middle/right convention.
-The experimental Apple `SetEncryption` and AES-128-CBC record layer are
-implemented, including integrity/sequence checks and the initial framebuffer
-rekey, but are deliberately not advertised while macOS interoperability is
-unverified. Normal Apple DH sessions therefore retain the previous unencrypted
-session behavior. This legacy format is not TLS or modern authenticated
-encryption.
+The server accepts Apple's `SetEncryption` negotiation and AES-128-CBC record
+layer, including integrity/sequence checks, one-message-per-record framing at
+macOS's own record size, and the initial framebuffer rekey.
+The rekey answers `SetEncryption` command 1 at once, as macOS's viewers expect,
+and after the client's input toggle (command 2) the server sends the
+`AppleDisplayLayout` metadata update macOS sends at login. `SetServerScaling`
+and `SetDisplay` are accepted and answered with the confirming layout, and
+every `SetEncodings` listing DisplayInfo or the layout encoding earns another
+layout report, as macOS does. This legacy Apple format is not TLS or modern
+authenticated encryption; it is used when the client requests it, and
+unencrypted sessions remain possible.
 Apple's gesture/scroll extension (message 0x17) is not implemented. When
 clipboard sharing is enabled, Apple DH sessions use Apple's `AutoPasteboard`
 and compressed pasteboard-archive messages rather
@@ -435,13 +440,20 @@ fill and JPEG rectangles do not use it.
 - Plain VNC mode is unencrypted, uses obsolete DES, truncates password security
   to at most 8 bytes, and permits offline guessing from captured challenges. Do
   not use it on untrusted networks.
-- Apple DH mode is experimental. `SetEncryption` and its initial rekey and
-  record framing are implemented but not advertised until live interoperability
-  with macOS Screen Sharing is verified. Apple uses legacy AES-128-CBC and SHA-1
-  here; this is not a substitute for TLS. Rekeying an already encrypted
-  session is unsupported and closes the connection. The gesture/scroll
-  extension (message 0x17) remains unsupported. Session traffic is unencrypted
-  after login.
+- Apple DH mode is experimental. `SetEncryption`, its rekey timing, the
+  display layout, `SetServerScaling`, and the record framing are implemented
+  and advertised. Apple uses legacy AES-128-CBC and SHA-1 here; this is not a
+  substitute for TLS. Rekeying an already encrypted session is unsupported and
+  closes the connection. `SetServerScaling` is honoured: the framebuffer is
+  rendered at the requested factor and the layout reports it, with pointer
+  coordinates kept in the unscaled framebuffer. The gesture/scroll extension
+  (message 0x17) remains unsupported. Without client-requested
+  `SetEncryption`, session traffic remains unencrypted after login.
+  Verified live with macOS Screen Sharing in December 2026 in Standard mode:
+  login, the encrypted record layer, display layout, server-side scaling,
+  framebuffer updates, cursor and pointer input all work in a stable session.
+  The viewer asks for a scale matching its window size, which the server
+  applies.
   Verified live with macOS Screen Sharing in December 2026: authentication,
   push updates, mouse/keyboard input, and bidirectional pasteboard archive
   text work in a stable session. Cyrillic clipboard text was also verified.

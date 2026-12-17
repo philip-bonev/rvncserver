@@ -15,7 +15,7 @@
 //! Hextile framebuffer-update encoding.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
 
 use crate::framebuffer::DamageRect;
@@ -42,7 +42,7 @@ struct HextileTile {
 }
 
 pub(super) fn send_hextile_rectangle(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     view: &FrameView<'_>,
     rectangle: DamageRect,
     pixel_format: PixelFormat,
@@ -74,7 +74,7 @@ pub(super) fn send_hextile_rectangle(
 }
 
 fn send_hextile_tile(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     view: &FrameView<'_>,
     tile: HextileTile,
     pixel_format: PixelFormat,
@@ -211,7 +211,7 @@ fn send_hextile_tile(
 }
 
 fn send_raw_hextile_tile(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     view: &FrameView<'_>,
     tile: HextileTile,
     pixel_format: PixelFormat,

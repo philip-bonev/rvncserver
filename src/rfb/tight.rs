@@ -38,7 +38,7 @@
 //! hints only; both map onto levels 0-9 as in the protocol.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
 
 use flate2::Compression;
@@ -134,7 +134,7 @@ impl TightState {
 }
 
 pub(super) fn send_tight_rectangle(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     view: &FrameView<'_>,
     rectangle: DamageRect,
     pixel_format: PixelFormat,
@@ -316,7 +316,7 @@ fn build_palette(
 }
 
 fn send_palette_rectangle(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     palette: &PaletteImage,
     state: &mut TightState,
     shutdown: &AtomicBool,
@@ -351,7 +351,7 @@ fn send_palette_rectangle(
 /// Send filtered data: uncompressed when tiny, else compact length and a
 /// self-contained compressed chunk of the stream.
 fn write_filtered(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl Write,
     data: &[u8],
     compressor: &mut StreamCompressor,
     shutdown: &AtomicBool,

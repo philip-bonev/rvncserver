@@ -19,6 +19,10 @@ const BODY_LENGTH_BYTES: usize = 2;
 const TRAILER_BYTES: usize = 20;
 const MAX_CIPHERTEXT_BYTES: usize = (u16::MAX as usize / BLOCK) * BLOCK;
 const MAX_BODY_BYTES: usize = MAX_CIPHERTEXT_BYTES - BODY_LENGTH_BYTES - TRAILER_BYTES;
+/// The body chunk macOS's own writer uses: its records carry a 0x8000-byte
+/// body (32,800 ciphertext bytes with the framing), and its viewers are built
+/// around that size — a larger record loses whole messages on the client.
+const RECORD_BODY_CHUNK: usize = 32 * 1024;
 const MIN_CIPHERTEXT_BYTES: usize = BODY_LENGTH_BYTES + TRAILER_BYTES + filler_len(0);
 
 /// Fresh record-layer key and initial chaining value from an Apple rekey.
@@ -203,6 +207,9 @@ impl AppleRecordLayer {
             .and_then(|length| length.checked_add(filler_len(body_len)))
             .and_then(|length| length.checked_add(TRAILER_BYTES))
             .ok_or_else(|| invalid("Apple record body length overflow"))?;
+        if body_len > MAX_BODY_BYTES {
+            return Err(invalid("Apple record body length is out of range"));
+        }
         if expected_len != ciphertext_len {
             return Err(invalid("Apple record body length does not match its frame"));
         }
@@ -231,7 +238,8 @@ impl AppleRecordLayer {
     }
 
     /// Write one plaintext chunk as one or more bounded records. The record
-    /// boundaries are transparent to the RFB byte stream.
+    /// boundaries are transparent to the RFB byte stream; the chunk size is
+    /// the one macOS itself writes, so its viewers accept every record.
     pub(super) fn write(
         &mut self,
         inner: &mut (impl Read + Write),
@@ -242,7 +250,7 @@ impl AppleRecordLayer {
         }
         let mut remaining = input;
         while !remaining.is_empty() {
-            let count = remaining.len().min(MAX_BODY_BYTES);
+            let count = remaining.len().min(RECORD_BODY_CHUNK);
             self.write_record(inner, &remaining[..count])?;
             remaining = &remaining[count..];
         }
@@ -276,6 +284,11 @@ impl AppleRecordLayer {
             .try_into()
             .map_err(|_| invalid("invalid Apple record chaining block"))?;
 
+        crate::log_debug!(
+            "rfb: Apple record out: {body_len} body bytes, {} ciphertext bytes, head {:02x?}",
+            plaintext.len(),
+            &body[..body.len().min(16)]
+        );
         inner.write_all(&ciphertext_len.to_be_bytes())?;
         inner.write_all(&plaintext)?;
         self.write_sequence = next_sequence;
@@ -443,6 +456,30 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(receiver.read_enabled());
+    }
+
+    #[test]
+    fn records_never_exceed_the_size_macos_writes() {
+        let (mut sender, mut receiver) = layer_pair();
+        receiver.enable_read().unwrap();
+        let message = vec![0x5a; RECORD_BODY_CHUNK * 2 + 37];
+        let mut sink = Cursor::new(Vec::new());
+        sender.write(&mut sink, &message).unwrap();
+        let wire = sink.into_inner();
+        let mut offset = 0;
+        let mut records = 0;
+        while offset < wire.len() {
+            let len = usize::from(u16::from_be_bytes([wire[offset], wire[offset + 1]]));
+            assert_eq!(len % BLOCK, 0, "record ciphertext is whole blocks");
+            assert!(
+                len <= 32_800,
+                "record of {len} ciphertext bytes exceeds macOS's own size"
+            );
+            offset += 2 + len;
+            records += 1;
+        }
+        assert_eq!(offset, wire.len(), "the wire holds whole records");
+        assert_eq!(records, 3, "a message spans whole records");
     }
 
     #[test]
