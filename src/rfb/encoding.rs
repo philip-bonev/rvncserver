@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use flate2::{Compress, Compression, FlushCompress, FlushDecompress};
 
-use crate::cli::RfbEncoding;
+use crate::cli::{RfbEncoding, ScaleFilter};
 use crate::framebuffer::{DamageRect, Frame, FrameDamage, FrameStore};
 
 use super::damage::{
@@ -181,6 +181,8 @@ pub(super) struct ClientUpdateState {
     /// rendered at it before encoding, and the client's rectangles, cursor
     /// and pointer arrive in the scaled framebuffer's pixels.
     pub(super) scale: f64,
+    /// The resampling filter the scaled framebuffer is rendered with.
+    pub(super) scale_filter: ScaleFilter,
     /// Apple RFB 3.889 push updates armed by `AutoFrameBufferUpdate`.
     pub(super) armed: Option<ArmedPush>,
     pub(super) zrle_compressor: StreamCompressor,
@@ -610,6 +612,56 @@ fn scale_rect(rect: DamageRect, scale: f64) -> DamageRect {
     }
 }
 
+/// The resampling kernel's half-width in source samples: taps farther than
+/// this from the sample point carry no weight.
+fn kernel_support(filter: ScaleFilter) -> f64 {
+    match filter {
+        ScaleFilter::Bilinear => 1.0,
+        ScaleFilter::Bicubic | ScaleFilter::Mitchell | ScaleFilter::BSpline => 2.0,
+        ScaleFilter::Lanczos3 => 3.0,
+    }
+}
+
+/// The interpolation weight `filter` gives a source sample `x` samples away
+/// from the sample point.
+fn kernel_weight(filter: ScaleFilter, x: f64) -> f64 {
+    let x = x.abs();
+    match filter {
+        ScaleFilter::Bilinear => {
+            if x < 1.0 {
+                1.0 - x
+            } else {
+                0.0
+            }
+        }
+        ScaleFilter::Bicubic => bc_spline(x, 0.0, 0.5),
+        ScaleFilter::Mitchell => bc_spline(x, 1.0 / 3.0, 1.0 / 3.0),
+        ScaleFilter::BSpline => bc_spline(x, 1.0, 0.0),
+        ScaleFilter::Lanczos3 => lanczos3(x),
+    }
+}
+
+/// The Mitchell–Netravali family of cubic splines at `x` samples: `b`
+/// controls blur and `c` controls ringing. Catmull-Rom ("bicubic") is
+/// (0, 1/2), Mitchell is (1/3, 1/3), and the uniform B-spline is (1, 0).
+fn bc_spline(x: f64, b: f64, c: f64) -> f64 {
+    if x >= 2.0 {
+        return 0.0;
+    }
+    let x2 = x * x;
+    let x3 = x2 * x;
+    if x < 1.0 {
+        ((12.0 - 9.0 * b - 6.0 * c) * x3 + (-18.0 + 12.0 * b + 6.0 * c) * x2 + (6.0 - 2.0 * b))
+            / 6.0
+    } else {
+        ((-b - 6.0 * c) * x3
+            + (6.0 * b + 30.0 * c) * x2
+            + (-12.0 * b - 48.0 * c) * x
+            + (8.0 * b + 24.0 * c))
+            / 6.0
+    }
+}
+
 /// The Lanczos-3 kernel: the interpolation weight at `x` samples.
 fn lanczos3(x: f64) -> f64 {
     let x = x.abs();
@@ -625,45 +677,90 @@ fn lanczos3(x: f64) -> f64 {
 
 /// The rectangle rendered at the applied scale, with the cursor composited
 /// into the source the way [`FrameView`] composes the unscaled frame. Each
-/// scaled pixel is a separable Lanczos-3 resampling of the rectangle's own
-/// pixels, which keeps the work proportional to the damage rather than the
-/// desktop. The sampling is anchored to the rectangle's place in the scaled
-/// framebuffer so a damage rectangle lands exactly where the whole repaint
-/// painted it.
-fn scaled_frame(view: &FrameView<'_>, rect: DamageRect, scale: f64) -> io::Result<Frame> {
+/// scaled pixel is a separable resampling of the rectangle's own pixels with
+/// the session's filter, which keeps the work proportional to the damage
+/// rather than the desktop. The sampling is anchored to the rectangle's place
+/// in the scaled framebuffer so a damage rectangle lands exactly where the
+/// whole repaint painted it.
+fn scaled_frame(
+    view: &FrameView<'_>,
+    rect: DamageRect,
+    scale: f64,
+    filter: ScaleFilter,
+) -> io::Result<Frame> {
     let scaled = scale_rect(rect, scale);
+    let pixels = resample_bgra(
+        |x, y| view.pixel(x, y),
+        rect.width,
+        rect.height,
+        scaled,
+        (rect.x, rect.y),
+        scale,
+        filter,
+    )?;
+    Frame::new(scaled.width, scaled.height, pixels).map_err(|error| invalid_data(error.to_string()))
+}
+
+/// The source sample nearest to `centre`, inside the source extent.
+fn nearest_sample(centre: f64, extent: u32) -> u32 {
+    ((centre + 0.5).floor().max(0.0) as u32).min(extent - 1)
+}
+
+/// Separable kernel resampling of a BGRA source rectangle into `scaled`'s
+/// pixels. The output pixel `(x, y)` samples the source at
+/// `((scaled.x + x + 0.5)/scale - 0.5 - origin.0, (scaled.y + y + 0.5)/scale -
+/// 0.5 - origin.1)`, so the result is anchored to the rectangle's place in the
+/// scaled framebuffer. Taps stay inside the source rectangle; at its edges the
+/// weights are renormalized so brightness is preserved.
+fn resample_bgra(
+    pixel: impl Fn(u32, u32) -> io::Result<[u8; 4]>,
+    source_width: u32,
+    source_height: u32,
+    scaled: DamageRect,
+    origin: (u32, u32),
+    scale: f64,
+    filter: ScaleFilter,
+) -> io::Result<Vec<u8>> {
     let width = scaled.width as usize;
     let height = scaled.height as usize;
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || source_width == 0 || source_height == 0 {
         return Err(invalid_data("scaled rectangle is empty"));
     }
-    let source_x = rect.x as usize;
-    let source_y = rect.y as usize;
-    let source_width = rect.width as usize;
-    let source_height = rect.height as usize;
+    let support = kernel_support(filter);
+    // The source samples carrying weight around `centre`. Clamped to the
+    // source rectangle, so the window shrinks at its edges.
+    let taps = |centre: f64, extent: u32| -> (u32, u32) {
+        let first = ((centre - support).ceil().max(0.0) as u32).min(extent - 1);
+        let last = ((centre + support).floor() as u32 + 1).clamp(first + 1, extent);
+        (first, last)
+    };
 
-    // Horizontal pass over the rectangle's own source rows.
-    let mut horizontal = vec![0f32; source_height * width * 4];
+    // Horizontal pass over the source rows.
+    let mut horizontal = vec![0f32; source_height as usize * width * 4];
     for y in 0..source_height {
         for x in 0..width {
-            let centre =
-                (f64::from(scaled.x + x as u32) + 0.5) / f64::from(scale) - 0.5 - f64::from(rect.x);
-            let first = (centre - 2.0).floor().max(0.0) as usize;
-            let last = (centre + 3.0).ceil().min(source_width as f64) as usize;
+            let centre = (f64::from(scaled.x + x as u32) + 0.5) / f64::from(scale)
+                - 0.5
+                - f64::from(origin.0);
+            let (first, last) = taps(centre, source_width);
             let mut sums = [0f32; 4];
             let mut weights = 0f32;
             for sample in first..last {
-                let weight = lanczos3(f64::from(sample as u32) - centre) as f32;
-                let bgra = view.pixel((source_x + sample) as u32, (source_y + y) as u32)?;
+                let weight = kernel_weight(filter, f64::from(sample) - centre) as f32;
+                let bgra = pixel(sample + origin.0, y + origin.1)?;
                 for channel in 0..4 {
                     sums[channel] += f32::from(bgra[channel]) * weight;
                 }
                 weights += weight;
             }
-            let at = (y * width + x) * 4;
-            if weights == 0.0 {
-                let sample = first.min(source_width.saturating_sub(1));
-                let bgra = view.pixel((source_x + sample) as u32, (source_y + y) as u32)?;
+            let at = (y as usize * width + x) * 4;
+            if weights.abs() < 1e-6 {
+                // A degenerate weight sum (possible with negative lobes):
+                // fall back to the nearest source sample.
+                let bgra = pixel(
+                    nearest_sample(centre, source_width) + origin.0,
+                    y + origin.1,
+                )?;
                 for channel in 0..4 {
                     horizontal[at + channel] = f32::from(bgra[channel]);
                 }
@@ -679,15 +776,14 @@ fn scaled_frame(view: &FrameView<'_>, rect: DamageRect, scale: f64) -> io::Resul
     let mut pixels = vec![0u8; width * height * 4];
     for y in 0..height {
         let centre =
-            (f64::from(scaled.y + y as u32) + 0.5) / f64::from(scale) - 0.5 - f64::from(rect.y);
-        let first = (centre - 2.0).floor().max(0.0) as usize;
-        let last = (centre + 3.0).ceil().min(source_height as f64) as usize;
+            (f64::from(scaled.y + y as u32) + 0.5) / f64::from(scale) - 0.5 - f64::from(origin.1);
+        let (first, last) = taps(centre, source_height);
         for x in 0..width {
             let mut sums = [0f32; 4];
             let mut weights = 0f32;
             for sample in first..last {
-                let weight = lanczos3(f64::from(sample as u32) - centre) as f32;
-                let at = (sample * width + x) * 4;
+                let weight = kernel_weight(filter, f64::from(sample) - centre) as f32;
+                let at = (sample as usize * width + x) * 4;
                 for channel in 0..4 {
                     sums[channel] += horizontal[at + channel] * weight;
                 }
@@ -695,15 +791,16 @@ fn scaled_frame(view: &FrameView<'_>, rect: DamageRect, scale: f64) -> io::Resul
             }
             let at = (y * width + x) * 4;
             for channel in 0..4 {
-                pixels[at + channel] = if weights == 0.0 {
-                    horizontal[at + channel].round().clamp(0.0, 255.0) as u8
+                pixels[at + channel] = if weights.abs() < 1e-6 {
+                    let fallback = (nearest_sample(centre, source_height) as usize * width + x) * 4;
+                    horizontal[fallback + channel].round().clamp(0.0, 255.0) as u8
                 } else {
                     (sums[channel] / weights).round().clamp(0.0, 255.0) as u8
                 };
             }
         }
     }
-    Frame::new(scaled.width, scaled.height, pixels).map_err(|error| invalid_data(error.to_string()))
+    Ok(pixels)
 }
 
 /// Announce a framebuffer resize to the client when the frame no longer
@@ -869,7 +966,7 @@ pub(super) fn send_update(
         let encode_view: &FrameView<'_> = if state.scale == 1.0 {
             &view
         } else {
-            encode_frame = scaled_frame(&view, *rect, state.scale)?;
+            encode_frame = scaled_frame(&view, *rect, state.scale, state.scale_filter)?;
             encode_view_holder = FrameView::new(&encode_frame, None);
             &encode_view_holder
         };
@@ -1016,7 +1113,7 @@ pub(super) fn send_update(
             let shape = if state.scale == 1.0 {
                 shape
             } else {
-                scaled_shape = scaled_cursor_shape(shape, state.scale)?;
+                scaled_shape = scaled_cursor_shape(shape, state.scale, state.scale_filter)?;
                 &scaled_shape
             };
             let position = state
@@ -1082,40 +1179,37 @@ pub(super) fn send_update(
     write_all_interruptible(socket, &message, shutdown)
 }
 
-/// The cursor shape as the scaled framebuffer carries it, averaged over the
-/// source pixels each scaled pixel covers.
+/// The cursor shape as the scaled framebuffer carries it, resampled with the
+/// session's filter the way the framebuffer itself is.
 fn scaled_cursor_shape(
     shape: &crate::cursor::CursorShape,
     scale: f64,
+    filter: ScaleFilter,
 ) -> io::Result<crate::cursor::CursorShape> {
     let width = ((f64::from(shape.width) * scale).round() as u16).max(1);
     let height = ((f64::from(shape.height) * scale).round() as u16).max(1);
-    let mut pixels = vec![0u8; usize::from(width) * usize::from(height) * 4];
-    for y in 0..usize::from(height) {
-        let top = (y as f64 / scale) as usize;
-        let bottom =
-            (((y + 1) as f64 / scale).ceil() as usize).clamp(top + 1, usize::from(shape.height));
-        for x in 0..usize::from(width) {
-            let left = (x as f64 / scale) as usize;
-            let right = (((x + 1) as f64 / scale).ceil() as usize)
-                .clamp(left + 1, usize::from(shape.width));
-            let mut sums = [0u32; 4];
-            let mut samples = 0u32;
-            for source_y in top..bottom {
-                for source_x in left..right {
-                    let source = (source_y * usize::from(shape.width) + source_x) * 4;
-                    for channel in 0..4 {
-                        sums[channel] += u32::from(shape.pixels[source + channel]);
-                    }
-                    samples += 1;
-                }
-            }
-            let at = (y * usize::from(width) + x) * 4;
-            for channel in 0..4 {
-                pixels[at + channel] = (sums[channel].saturating_add(samples / 2) / samples) as u8;
-            }
-        }
-    }
+    let pixels = resample_bgra(
+        |x, y| {
+            let at = (y as usize * usize::from(shape.width) + x as usize) * 4;
+            Ok([
+                shape.pixels[at],
+                shape.pixels[at + 1],
+                shape.pixels[at + 2],
+                shape.pixels[at + 3],
+            ])
+        },
+        u32::from(shape.width),
+        u32::from(shape.height),
+        DamageRect {
+            x: 0,
+            y: 0,
+            width: u32::from(width),
+            height: u32::from(height),
+        },
+        (0, 0),
+        scale,
+        filter,
+    )?;
     Ok(crate::cursor::CursorShape {
         width,
         height,
@@ -1898,6 +1992,7 @@ pub(crate) fn test_update_state(encoding: Encoding, copy_rect_enabled: bool) -> 
         full_refresh_allowed_at: None,
         repaint_owed: false,
         scale: 1.0,
+        scale_filter: ScaleFilter::default(),
         zrle_compressor: StreamCompressor::new(Compression::default()),
         zlib_compressor: StreamCompressor::new(Compression::default()),
         tight: TightState::new(1),
@@ -1940,6 +2035,145 @@ mod tests {
                 height: 10
             }
         );
+    }
+
+    /// The filters are symmetric around the sample point, stay silent outside
+    /// their support, keep the partition of unity (which is what preserves a
+    /// constant color), and known weights at the sample point.
+    #[test]
+    fn resampling_kernels_are_symmetric_and_normalized() {
+        let filters = [
+            ScaleFilter::Bilinear,
+            ScaleFilter::Bicubic,
+            ScaleFilter::Mitchell,
+            ScaleFilter::BSpline,
+            ScaleFilter::Lanczos3,
+        ];
+        for filter in filters {
+            for x in [0.25, 0.5, 1.25, 2.5] {
+                assert_eq!(
+                    kernel_weight(filter, x),
+                    kernel_weight(filter, -x),
+                    "{filter:?} symmetric at {x}"
+                );
+            }
+            assert_eq!(
+                kernel_weight(filter, kernel_support(filter)),
+                0.0,
+                "{filter:?} is silent outside its support"
+            );
+            // At the sample point the interpolating kernels (Bilinear,
+            // Bicubic, Lanczos-3) take the sample as is; Mitchell and the
+            // B-spline are approximating splines and average their
+            // neighbours there.
+            let at_zero = match filter {
+                ScaleFilter::Bilinear | ScaleFilter::Bicubic | ScaleFilter::Lanczos3 => 1.0,
+                ScaleFilter::Mitchell => 8.0 / 9.0,
+                ScaleFilter::BSpline => 2.0 / 3.0,
+            };
+            assert!(
+                (kernel_weight(filter, 0.0) - at_zero).abs() < 1e-9,
+                "{filter:?} weight at the sample point"
+            );
+            // Weights at uniform source samples sum to one around any point,
+            // which is what preserves constant colors.
+            let tolerance = if filter == ScaleFilter::Lanczos3 {
+                // Lanczos-3 is not a partition of unity; it is renormalized.
+                0.05
+            } else {
+                1e-9
+            };
+            for centre in [0.0, 0.25, 0.5] {
+                let sum: f64 = (-8i32..=8)
+                    .map(|sample| kernel_weight(filter, f64::from(sample) - centre))
+                    .sum();
+                assert!(
+                    (sum - 1.0).abs() < tolerance,
+                    "{filter:?} sums to {sum} at centre {centre}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bilinear_resampling_interpolates_between_source_samples() {
+        // Two source samples 0 and 255 scaled 2:1 average to 128.
+        let source = [[0u8, 0, 0, 255], [255, 255, 255, 255]];
+        let pixels = resample_bgra(
+            |x, _y| Ok(source[x as usize]),
+            2,
+            1,
+            DamageRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            (0, 0),
+            0.5,
+            ScaleFilter::Bilinear,
+        )
+        .unwrap();
+        assert_eq!(pixels, vec![128, 128, 128, 255]);
+    }
+
+    #[test]
+    fn every_filter_preserves_constant_colors_when_scaling() {
+        let frame = Frame::new(8, 8, vec![77u8; 8 * 8 * 4]).unwrap();
+        let view = FrameView::new(&frame, None);
+        for filter in [
+            ScaleFilter::Bilinear,
+            ScaleFilter::Bicubic,
+            ScaleFilter::Mitchell,
+            ScaleFilter::BSpline,
+            ScaleFilter::Lanczos3,
+        ] {
+            // A rectangle anchored inside the scaled framebuffer, so the
+            // anchor offsets are exercised too. The rectangle's edges round
+            // outward, so 6x6 at 0.5 anchored at (1, 1) covers 4x4.
+            let scaled = scaled_frame(
+                &view,
+                DamageRect {
+                    x: 1,
+                    y: 1,
+                    width: 6,
+                    height: 6,
+                },
+                0.5,
+                filter,
+            )
+            .unwrap();
+            assert_eq!((scaled.width, scaled.height), (4, 4), "{filter:?}");
+            assert!(
+                scaled.data.iter().all(|byte| *byte == 77),
+                "{filter:?} preserves a constant color"
+            );
+        }
+    }
+
+    #[test]
+    fn scaled_cursor_shapes_keep_their_size_hotspot_and_colors() {
+        let shape = crate::cursor::CursorShape {
+            width: 4,
+            height: 4,
+            hotspot: (3, 3),
+            pixels: std::sync::Arc::new(vec![200u8; 4 * 4 * 4]),
+        };
+        for filter in [
+            ScaleFilter::Bilinear,
+            ScaleFilter::Bicubic,
+            ScaleFilter::Mitchell,
+            ScaleFilter::BSpline,
+            ScaleFilter::Lanczos3,
+        ] {
+            let scaled = scaled_cursor_shape(&shape, 0.5, filter).unwrap();
+            assert_eq!((scaled.width, scaled.height), (2, 2), "{filter:?}");
+            assert!(scaled.hotspot.0 < 2 && scaled.hotspot.1 < 2, "{filter:?}");
+            assert!(
+                scaled.pixels.iter().all(|byte| *byte == 200),
+                "{filter:?} preserves the cursor colors"
+            );
+        }
     }
 
     #[test]

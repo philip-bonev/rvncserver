@@ -126,6 +126,17 @@ stream size. Level 0 stores the data uncompressed. Raw and Hextile are not
 affected by this setting. Tight honors the client's compression-level and
 JPEG-quality pseudo-encodings when it advertises them.
 
+When a client asks for server-side framebuffer scaling (`SetServerScaling` in
+Apple DH sessions), the server renders the framebuffer at the requested factor
+before encoding. The resampling filter is chosen with `--scale-filter <FILTER>`
+or `"scale_filter"` in JSON (default `bilinear`). Available filters are
+`linear` (an alias of `bilinear`), `bilinear`, `bicubic` (Catmull-Rom),
+`mitchell`, `bspline`, and `lanczos3`. Linear/bilinear is the fastest and is
+enough for most sessions; `bicubic` and `lanczos3` are sharper, `mitchell` and
+`bspline` are softer and free of ringing. Only the damaged rectangles are
+resampled, so the cost follows the on-screen change rather than the desktop
+size.
+
 By default, settings are loaded from `$XDG_CONFIG_HOME/rvncserver/config.json`
 or `~/.config/rvncserver/config.json`. Pass `--config <PATH>` to select another
 file. Command-line options override values from JSON. Paths in the JSON file are
@@ -445,8 +456,9 @@ fill and JPEG rectangles do not use it.
   and advertised. Apple uses legacy AES-128-CBC and SHA-1 here; this is not a
   substitute for TLS. Rekeying an already encrypted session is unsupported and
   closes the connection. `SetServerScaling` is honoured: the framebuffer is
-  rendered at the requested factor with Lanczos-3 resampling and the layout
-  reports it, with pointer coordinates kept in the unscaled framebuffer. The
+  rendered at the requested factor with the `--scale-filter` resampling filter
+  (default bilinear) and the layout reports it, with pointer coordinates kept
+  in the unscaled framebuffer. The
   gesture/scroll extension (message 0x17) remains unsupported. Without
   client-requested `SetEncryption`, session traffic remains unencrypted after
   login.

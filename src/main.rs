@@ -713,6 +713,7 @@ fn active_config_json(config: &Config) -> io::Result<String> {
         "client_timeout": config.client_timeout,
         "handshake_timeout": config.handshake_timeout,
         "compression_level": config.compression_level,
+        "scale_filter": config.scale_filter.name(),
         "encodings": encodings,
         "auth_mode": auth_mode,
         "tls_cert": path_value(config.tls_cert.as_deref()),

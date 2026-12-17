@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use flate2::Compression;
 
-use crate::cli::RfbEncoding;
+use crate::cli::{RfbEncoding, ScaleFilter};
 use crate::framebuffer::{DamageRect, FrameStore};
 use crate::input::ClientEvent;
 
@@ -135,6 +135,8 @@ pub struct RfbConfig {
     pub handshake_timeout: Duration,
     /// Deflate compression level for Zlib and ZRLE (0-9).
     pub compression_level: u32,
+    /// Resampling filter for the scaled framebuffer (`SetServerScaling`).
+    pub scale_filter: ScaleFilter,
     /// Optional allowlist; Raw remains a required fallback.
     pub encodings: Option<Vec<RfbEncoding>>,
     /// Optional TLS/VeNCrypt authentication settings.
@@ -393,6 +395,7 @@ fn handle_client(
         armed: None,
         repaint_owed: true,
         scale: 1.0,
+        scale_filter: config.scale_filter,
         session_size: (config.width, config.height),
     };
     let mut last_client_message = Instant::now();
@@ -1951,6 +1954,7 @@ pub(crate) fn test_rfb_config(max_clients: usize) -> RfbConfig {
         client_timeout: Duration::ZERO,
         handshake_timeout: Duration::from_secs(60),
         compression_level: crate::cli::DEFAULT_COMPRESSION_LEVEL,
+        scale_filter: ScaleFilter::default(),
         authentication: None,
     }
 }
@@ -2031,6 +2035,7 @@ mod tests {
                     client_timeout: Duration::ZERO,
                     handshake_timeout: Duration::from_secs(60),
                     compression_level: 1,
+                    scale_filter: ScaleFilter::default(),
                     authentication: None,
                 },
                 &server_shutdown,
@@ -2354,6 +2359,7 @@ mod tests {
                     client_timeout: Duration::ZERO,
                     handshake_timeout: Duration::from_secs(60),
                     compression_level: 1,
+                    scale_filter: ScaleFilter::default(),
                     authentication: None,
                 },
                 &server_shutdown,
@@ -2726,6 +2732,7 @@ mod tests {
                     client_timeout: Duration::ZERO,
                     handshake_timeout: Duration::from_secs(60),
                     compression_level: crate::cli::DEFAULT_COMPRESSION_LEVEL,
+                    scale_filter: ScaleFilter::default(),
                     authentication: None,
                 },
                 &server_shutdown,
@@ -3079,6 +3086,7 @@ mod tests {
                     client_timeout: Duration::ZERO,
                     handshake_timeout: Duration::from_secs(60),
                     compression_level: crate::cli::DEFAULT_COMPRESSION_LEVEL,
+                    scale_filter: ScaleFilter::default(),
                     authentication: None,
                 },
                 &server_shutdown,
@@ -3173,6 +3181,7 @@ mod tests {
                 client_timeout: Duration::ZERO,
                 handshake_timeout: Duration::from_secs(60),
                 compression_level: crate::cli::DEFAULT_COMPRESSION_LEVEL,
+                scale_filter: ScaleFilter::default(),
                 authentication: Some(Arc::new(AuthenticationConfig::Vnc {
                     password: b"password".to_vec(),
                 })),
@@ -3251,6 +3260,7 @@ mod tests {
                     client_timeout: Duration::ZERO,
                     handshake_timeout: Duration::from_secs(60),
                     compression_level: crate::cli::DEFAULT_COMPRESSION_LEVEL,
+                    scale_filter: ScaleFilter::default(),
                     authentication: None,
                 },
                 &server_shutdown,
@@ -3337,6 +3347,7 @@ mod tests {
                 client_timeout: Duration::ZERO,
                 handshake_timeout: Duration::from_secs(60),
                 compression_level: crate::cli::DEFAULT_COMPRESSION_LEVEL,
+                scale_filter: ScaleFilter::default(),
                 encodings: None,
                 authentication: None,
             };
@@ -3438,6 +3449,7 @@ mod tests {
                 client_timeout: Duration::ZERO,
                 handshake_timeout: Duration::from_secs(60),
                 compression_level: crate::cli::DEFAULT_COMPRESSION_LEVEL,
+                scale_filter: ScaleFilter::default(),
                 encodings: None,
                 authentication: None,
             };
@@ -3515,6 +3527,7 @@ mod tests {
                 client_timeout: Duration::from_secs(1),
                 handshake_timeout: Duration::from_secs(60),
                 compression_level: crate::cli::DEFAULT_COMPRESSION_LEVEL,
+                scale_filter: ScaleFilter::default(),
                 encodings: None,
                 authentication: None,
             };
@@ -3656,6 +3669,7 @@ mod tests {
                     client_timeout: Duration::ZERO,
                     handshake_timeout: Duration::from_secs(60),
                     compression_level: 1,
+                    scale_filter: ScaleFilter::default(),
                     authentication: Some(Arc::new(AuthenticationConfig::AppleDh {
                         username: b"rvnc".to_vec(),
                         password: b"secret".to_vec(),

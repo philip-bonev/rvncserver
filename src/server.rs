@@ -200,6 +200,7 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
             client_timeout: Duration::from_secs(config.client_timeout),
             handshake_timeout: Duration::from_secs(config.handshake_timeout),
             compression_level: config.compression_level,
+            scale_filter: config.scale_filter,
             encodings: config.encodings.clone(),
             authentication: Some(authentication),
         },

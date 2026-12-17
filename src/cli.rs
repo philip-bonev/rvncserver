@@ -79,6 +79,56 @@ impl RfbEncoding {
     }
 }
 
+/// Resampling filter used when the framebuffer is rendered at a server-side
+/// scaling factor. `linear` and `bilinear` are two names for the same filter:
+/// linear interpolation is bilinear in two dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScaleFilter {
+    /// Linear interpolation (two taps per sample).
+    #[default]
+    Bilinear,
+    /// Catmull-Rom cubic (four taps, slight sharpening).
+    Bicubic,
+    /// Mitchell–Netravali cubic (four taps, softer than Bicubic).
+    Mitchell,
+    /// Uniform cubic B-spline (four taps, the softest cubic).
+    BSpline,
+    /// Lanczos with a=3 (six taps, sharp with some ringing).
+    Lanczos3,
+}
+
+/// Names accepted for [`ScaleFilter`]; the error message must list the same
+/// names.
+pub const SCALE_FILTER_NAMES: &str = "linear, bilinear, bicubic, mitchell, bspline, lanczos3";
+
+/// Validation message for an unrecognized [`ScaleFilter`].
+pub const SCALE_FILTER_ERROR: &str =
+    "scale_filter must be one of: linear, bilinear, bicubic, mitchell, bspline, lanczos3";
+
+impl ScaleFilter {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "linear" | "bilinear" => Some(Self::Bilinear),
+            "bicubic" => Some(Self::Bicubic),
+            "mitchell" => Some(Self::Mitchell),
+            "bspline" | "b-spline" => Some(Self::BSpline),
+            "lanczos3" | "lanczos" => Some(Self::Lanczos3),
+            _ => None,
+        }
+    }
+
+    /// The canonical name used in reports and the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bilinear => "bilinear",
+            Self::Bicubic => "bicubic",
+            Self::Mitchell => "mitchell",
+            Self::BSpline => "bspline",
+            Self::Lanczos3 => "lanczos3",
+        }
+    }
+}
+
 /// Supported RFB authentication modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AuthMode {
@@ -128,6 +178,8 @@ pub struct Config {
     pub handshake_timeout: u64,
     /// Deflate compression level for Zlib and ZRLE (0-9).
     pub compression_level: u32,
+    /// Resampling filter for the server-side scaled framebuffer.
+    pub scale_filter: ScaleFilter,
     /// Optional allowlist of framebuffer encodings; Raw must be included.
     pub encodings: Option<Vec<RfbEncoding>>,
     /// TLS server certificate PEM path.
@@ -248,6 +300,7 @@ struct FileConfig {
     client_timeout: Option<u64>,
     handshake_timeout: Option<u64>,
     compression_level: Option<u32>,
+    scale_filter: Option<String>,
     encodings: Option<Vec<String>>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
@@ -282,6 +335,7 @@ where
     let mut client_timeout = DEFAULT_CLIENT_TIMEOUT;
     let mut handshake_timeout = DEFAULT_HANDSHAKE_TIMEOUT;
     let mut compression_level = DEFAULT_COMPRESSION_LEVEL;
+    let mut scale_filter = ScaleFilter::default();
     let mut encodings = None;
     let mut tls_cert = None;
     let mut tls_key = None;
@@ -306,6 +360,7 @@ where
     let mut client_timeout_set = false;
     let mut handshake_timeout_set = false;
     let mut compression_level_set = false;
+    let mut scale_filter_set = false;
     let mut encodings_set = false;
     let mut tls_cert_set = false;
     let mut tls_key_set = false;
@@ -429,6 +484,15 @@ where
                         "compression_level must be an integer between 0 and 9",
                     )
                 })?;
+            }
+            "--scale-filter" => {
+                if scale_filter_set {
+                    return Err(CliError::DuplicateOption("--scale-filter"));
+                }
+                scale_filter_set = true;
+                let value = take_value(inline_value, &mut args, "--scale-filter")?;
+                scale_filter = ScaleFilter::parse(&value)
+                    .ok_or(CliError::IncompatibleOptions(SCALE_FILTER_ERROR))?;
             }
             "--capture-probe" => {
                 if capture_probe_set {
@@ -716,6 +780,12 @@ where
             "compression_level must be between 0 and 9",
         ));
     }
+    if !scale_filter_set {
+        if let Some(value) = &file_config.scale_filter {
+            scale_filter = ScaleFilter::parse(value)
+                .ok_or_else(|| CliError::ConfigFile(SCALE_FILTER_ERROR.to_string()))?;
+        }
+    }
     if !encodings_set {
         encodings = file_config
             .encodings
@@ -892,6 +962,7 @@ where
         client_timeout,
         handshake_timeout,
         compression_level,
+        scale_filter,
         encodings,
         tls_cert,
         tls_key,
@@ -1066,6 +1137,8 @@ Options:
   --handshake-timeout <SEC> Authentication and initialization timeout (default: 30)
   --compression-level <0-9> Zlib/ZRLE/Tight deflate level (default: 6)
                             Level 1-3 is recommended for fast local networks
+  --scale-filter <FILTER>  Resampling for the scaled framebuffer (default: bilinear)
+                           Filters: {SCALE_FILTER_NAMES}; linear is an alias of bilinear
   --capture-probe <PATH>   Capture one frame to a PPM file and exit
   --config <PATH>          Load JSON settings (default: ~/.config/rvncserver/config.json)
   --tls-cert <PATH>        TLS server certificate PEM for VeNCrypt modes
@@ -1152,6 +1225,7 @@ mod tests {
         assert!(!config.enable_clipboard);
         assert_eq!(config.max_clients, 4);
         assert_eq!(config.compression_level, 6);
+        assert_eq!(config.scale_filter, ScaleFilter::Bilinear);
         assert_eq!(config.encodings, None);
         assert!(config.tls_cert.is_none());
         assert!(config.tls_key.is_none());
@@ -1193,6 +1267,47 @@ mod tests {
         );
         assert!(parse(&["--compression-level", "fast"]).is_err());
         assert!(parse(&["--compression-level", "3", "--compression-level", "4"]).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_scale_filter() {
+        // linear and bilinear are two names for the same filter.
+        assert_eq!(
+            config(&["--scale-filter", "linear"]).scale_filter,
+            ScaleFilter::Bilinear
+        );
+        assert_eq!(
+            config(&["--scale-filter=bilinear"]).scale_filter,
+            ScaleFilter::Bilinear
+        );
+        assert_eq!(
+            config(&["--scale-filter", "bicubic"]).scale_filter,
+            ScaleFilter::Bicubic
+        );
+        assert_eq!(
+            config(&["--scale-filter", "mitchell"]).scale_filter,
+            ScaleFilter::Mitchell
+        );
+        assert_eq!(
+            config(&["--scale-filter", "bspline"]).scale_filter,
+            ScaleFilter::BSpline
+        );
+        assert_eq!(
+            config(&["--scale-filter", "b-spline"]).scale_filter,
+            ScaleFilter::BSpline
+        );
+        assert_eq!(
+            config(&["--scale-filter", "lanczos3"]).scale_filter,
+            ScaleFilter::Lanczos3
+        );
+        assert_eq!(
+            parse(&["--scale-filter", "gaussian"]),
+            Err(CliError::IncompatibleOptions(SCALE_FILTER_ERROR))
+        );
+        assert!(parse(&["--scale-filter", "mitchell", "--scale-filter", "bicubic"]).is_err());
+        assert!(parse(&["--scale-filter"]).is_err());
+        // The error and the help list the same names.
+        assert!(SCALE_FILTER_ERROR.contains(SCALE_FILTER_NAMES));
     }
 
     #[test]
@@ -1463,7 +1578,7 @@ mod tests {
         ));
         fs::write(
             &path,
-            r#"{"listen":"0.0.0.0","port":5901,"enable_input":true,"enable_cursor":true,"enable_clipboard":true,"max_clients":2,"compression_level":3,"auth_mode":"vnc","tls_cert":"cert.pem","tls_key":"key.pem","password_file":"credentials.txt","encodings":["raw","zrle"],"daemonize":true,"log_file":"rvncserver.log","log_max_size":"2MB","log_max_rotations":2}"#,
+            r#"{"listen":"0.0.0.0","port":5901,"enable_input":true,"enable_cursor":true,"enable_clipboard":true,"max_clients":2,"compression_level":3,"scale_filter":"mitchell","auth_mode":"vnc","tls_cert":"cert.pem","tls_key":"key.pem","password_file":"credentials.txt","encodings":["raw","zrle"],"daemonize":true,"log_file":"rvncserver.log","log_max_size":"2MB","log_max_rotations":2}"#,
         )
         .unwrap();
         let path_argument = path.to_string_lossy().into_owned();
@@ -1475,6 +1590,11 @@ mod tests {
         assert!(loaded.enable_clipboard);
         assert_eq!(loaded.max_clients, 2);
         assert_eq!(loaded.compression_level, 3);
+        assert_eq!(loaded.scale_filter, ScaleFilter::Mitchell);
+        assert_eq!(
+            config(&["--config", &path_argument, "--scale-filter", "lanczos3"]).scale_filter,
+            ScaleFilter::Lanczos3
+        );
         assert_eq!(
             config(&["--config", &path_argument, "--compression-level", "7"]).compression_level,
             7
@@ -1524,6 +1644,11 @@ mod tests {
         fs::write(&path, r#"{"unknown":true}"#).unwrap();
         let result = parse(&["--config", &path.to_string_lossy()]);
         assert!(matches!(result, Err(CliError::ConfigFile(_))));
+        fs::write(&path, r#"{"scale_filter":"gaussian"}"#).unwrap();
+        let result = parse(&["--config", &path.to_string_lossy()]);
+        assert!(
+            matches!(result, Err(CliError::ConfigFile(message)) if message == SCALE_FILTER_ERROR)
+        );
         fs::remove_file(path).unwrap();
     }
 
