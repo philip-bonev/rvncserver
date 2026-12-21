@@ -572,7 +572,7 @@ fn handle_client(
                     write_all_interruptible(&mut stream, &layout, shutdown)?;
                     crate::log_debug!("rfb: sent Apple display layout {width}x{height}");
                     update_state.repaint_owed = true;
-                    queue_full_refresh(&mut update_state);
+                    queue_full_refresh(store, &mut update_state);
                 }
             }
             3 => {
@@ -960,10 +960,10 @@ fn handle_client(
                 // macOS renders the framebuffer at the factor before encoding
                 // it: the client's framebuffer shrinks to it and the layout
                 // reports the applied factor. The factor applies to the
-                // virtual display; the frame is rendered at the ratio between
-                // the two.
+                // display's points; the pixel density is only for the media
+                // streams and the pointer coordinates.
                 apple_client_scale = scale;
-                update_state.scale = scale * apple_virtual_ratio;
+                update_state.scale = scale;
                 update_state.repaint_owed = true;
                 crate::log_info!("rfb: Apple SetServerScaling {scale}");
                 let (_, frame) = store
@@ -979,7 +979,7 @@ fn handle_client(
                 )?;
                 write_all_interruptible(&mut stream, &layout, shutdown)?;
                 crate::log_debug!("rfb: sent Apple display layout {width}x{height}");
-                queue_full_refresh(&mut update_state);
+                queue_full_refresh(store, &mut update_state);
             }
             APPLE_MSG_SET_DISPLAY => {
                 // type, a combine-all flag, a reserved u16 and a display id.
@@ -1090,7 +1090,7 @@ fn handle_client(
                         crate::log_debug!("rfb: sent Apple display layout {width}x{height}");
                         update_state.repaint_owed = true;
                         if !config.enable_apple_media {
-                            queue_full_refresh(&mut update_state);
+                            queue_full_refresh(store, &mut update_state);
                         }
                     }
                     _ => {
@@ -1182,7 +1182,15 @@ fn handle_client(
                     {
                         apple_virtual_ratio = ratio_x;
                         apple_virtual_points = Some((pt_w as u16, pt_h as u16));
-                        update_state.scale = apple_client_scale * apple_virtual_ratio;
+                        // The client's factor applies to the display's
+                        // points; the frame stands in for them, so the
+                        // rendered scale is the factor alone.
+                        update_state.scale = apple_client_scale;
+                        // The client addresses the display's points from
+                        // here on; the size follows without a DesktopSize
+                        // resize, which the layout report above announces.
+                        update_state.session_size =
+                            encoding::scaled_size(&frame, update_state.scale)?;
                         logical = (pt_w as u16, pt_h as u16);
                     }
                 }
@@ -1206,23 +1214,21 @@ fn handle_client(
                     framebuffer.1,
                     apple_virtual_ratio
                 );
-                // Probe the media pseudo-encodings the viewer lists with the
-                // selected mode record: the shape of the configuration
-                // messages a macOS server sends after the layout. The
-                // viewer's media offer is what reveals the rest of the
-                // format.
-                if let Some(record) = payload.get(160..188) {
-                    // The message opens with a version field — the request's
-                    // own is 1 — and the rest echoes the selected mode.
-                    let mut mode_record = [0u8; 28];
-                    mode_record.copy_from_slice(record);
-                    mode_record[0..2].copy_from_slice(&1u16.to_be_bytes());
-                    for encoding in [0x453u32, 0x455, 0x456] {
-                        let probe = apple_media_probe_update(encoding, &mode_record);
-                        write_all_interruptible(&mut stream, &probe, shutdown)?;
-                        crate::log_debug!("rfb: sent Apple media probe for encoding {encoding:#x}");
-                    }
+                // The media announcements a macOS server sends right after
+                // the display layout: where the session's RTP streams live
+                // (1010), the tile stream ids (0x453), the keyboard layout
+                // (0x455) and the machine's identity (0x456). Reproduced
+                // byte for byte from a macOS server's own High Performance
+                // session; the viewer answers with its media offer.
+                for update in [
+                    apple_media_streams_update(5900, 5901),
+                    apple_stream_ids_update(&[0x1008fd00, 0x1008fd01, 0x1008fd02, 0x1008fd03]),
+                    apple_keyboard_layout_update("com.apple.keylayout.ABC"),
+                    apple_system_info_update("LinuxPC", "unknown", "unknown"),
+                ] {
+                    write_all_interruptible(&mut stream, &update, shutdown)?;
                 }
+                crate::log_debug!("rfb: sent the Apple media announcements");
             }
             // With the experimental Apple media advertisement the viewer
             // may send message types this server does not implement — the
@@ -1239,7 +1245,7 @@ fn handle_client(
                     crate::log_debug!(
                         "rfb: traced unknown Apple client message type {other:#04x} ({} bytes): {}",
                         remainder.len(),
-                        hex_head(&remainder, 512)
+                        hex_head(&remainder, 4096)
                     );
                     continue;
                 }
@@ -1304,19 +1310,75 @@ const APPLE_MSG_SET_ENCRYPTION: u8 = 0x12;
 /// `logical` is the desktop in points and `framebuffer` the pixels the client
 /// addresses: the frame rendered at the applied `SetServerScaling` factor,
 /// which the display record reports as the viewer's scale.
-/// A one-rectangle metadata update in the shape Apple's own display metadata
-/// takes, here carrying one of the media pseudo-encodings the viewer lists
-/// and echoing the selected display mode record back — the shape of the
-/// 80-byte configuration messages a macOS server sends after the display
-/// layout. The viewer's own media offer is what reveals the rest.
-fn apple_media_probe_update(encoding: u32, mode: &[u8; 28]) -> Vec<u8> {
-    let mut update = Vec::with_capacity(4 + 8 + 4 + 2 + mode.len());
+/// A one-rectangle metadata update: Apple's own display and media metadata
+/// travels as a zero-geometry rectangle with the pseudo-encoding as its
+/// type and a u16-prefixed payload.
+fn apple_metadata_update(encoding: u32, payload: &[u8]) -> Vec<u8> {
+    let mut update = Vec::with_capacity(4 + 8 + 4 + 2 + payload.len());
     update.extend_from_slice(&[0, 0, 0, 1]); // one rectangle
     update.extend_from_slice(&[0; 8]); // zero geometry
     update.extend_from_slice(&encoding.to_be_bytes());
-    update.extend_from_slice(&u16::try_from(mode.len()).unwrap_or(0).to_be_bytes());
-    update.extend_from_slice(mode);
+    update.extend_from_slice(&u16::try_from(payload.len()).unwrap_or(0).to_be_bytes());
+    update.extend_from_slice(payload);
     update
+}
+
+/// The media stream announcement (pseudo-encoding 1010): where the session's
+/// audio and video RTP streams live. Reproduced byte for byte from a macOS
+/// server's own High Performance session.
+fn apple_media_streams_update(audio_port: u16, video_port: u16) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(36);
+    payload.extend_from_slice(&1u16.to_be_bytes()); // version
+    payload.extend_from_slice(&1u16.to_be_bytes());
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&audio_port.to_be_bytes());
+    payload.extend_from_slice(&1u32.to_be_bytes());
+    payload.extend_from_slice(&video_port.to_be_bytes());
+    payload.extend_from_slice(&1u32.to_be_bytes());
+    payload.extend_from_slice(&[0u8; 16]);
+    apple_metadata_update(0x3f2, &payload)
+}
+
+/// The video tile stream ids (pseudo-encoding 0x453): the session streams
+/// the display as several tiles, one stream each.
+fn apple_stream_ids_update(ids: &[u32]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4 + ids.len() * 4);
+    payload.extend_from_slice(&1u16.to_be_bytes()); // version
+    payload.extend_from_slice(&u16::try_from(ids.len()).unwrap_or(0).to_be_bytes());
+    for id in ids {
+        payload.extend_from_slice(&id.to_be_bytes());
+    }
+    apple_metadata_update(0x453, &payload)
+}
+
+/// The keyboard layout the session types with (pseudo-encoding 0x455). The
+/// string travels without a terminator, its length prefixed.
+fn apple_keyboard_layout_update(layout: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8 + layout.len());
+    payload.extend_from_slice(&1u16.to_be_bytes()); // version
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&u16::try_from(layout.len()).unwrap_or(0).to_be_bytes());
+    payload.extend_from_slice(layout.as_bytes());
+    apple_metadata_update(0x455, &payload)
+}
+
+/// The machine's identity for the session (pseudo-encoding 0x456): the
+/// model identifier and two device strings, then a trailing zero word.
+fn apple_system_info_update(model: &str, device: &str, graphics: &str) -> Vec<u8> {
+    let strings = [model, device, graphics];
+    let mut payload = Vec::with_capacity(16 + strings.len() * 2 + 25);
+    payload.extend_from_slice(&2u16.to_be_bytes()); // version
+    payload.extend_from_slice(&1u32.to_be_bytes());
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    for string in strings {
+        payload.extend_from_slice(&u16::try_from(string.len() + 1).unwrap_or(0).to_be_bytes());
+    }
+    for string in strings {
+        payload.extend_from_slice(string.as_bytes());
+        payload.push(0);
+    }
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    apple_metadata_update(0x456, &payload)
 }
 
 fn apple_display_layout_update(
@@ -1389,13 +1451,14 @@ fn apple_layout_for(
             .map_err(|_| invalid_data("desktop height exceeds RFB limits"))?,
     ));
     let framebuffer = encoding::scaled_size(&frame, state.scale)?;
-    // The viewer scale applies to the virtual display's native size, not to
-    // the frame standing in for it.
+    // The viewer scale applies to the display's points, which the frame
+    // stands in for; the density carries the pixel ratio for the media
+    // streams.
     apple_display_layout_update(
         logical,
         framebuffer,
         current,
-        state.scale / virtual_display.1,
+        state.scale,
         4,
         current,
         virtual_display.1,
@@ -1408,15 +1471,23 @@ fn apple_pixel_format() -> [u8; 16] {
 }
 
 /// A layout relabels the client's framebuffer, so the full content follows it
-/// — the update a resize earns — instead of waiting for damage.
-fn queue_full_refresh(update_state: &mut ClientUpdateState) {
-    let (width, height) = update_state.session_size;
+/// — the update a resize earns — instead of waiting for damage. The request
+/// is in the frame's own pixels: the session size is the frame rendered at
+/// the applied scale, and the update machinery does the scaling.
+fn queue_full_refresh(store: &FrameStore, update_state: &mut ClientUpdateState) {
+    let (width, height) = store
+        .latest()
+        .map(|(_, frame)| (frame.width, frame.height))
+        .unwrap_or_else(|| {
+            let (width, height) = update_state.session_size;
+            (u32::from(width), u32::from(height))
+        });
     update_state.pending_update = Some(PendingUpdate {
         rect: DamageRect {
             x: 0,
             y: 0,
-            width: u32::from(width),
-            height: u32::from(height),
+            width,
+            height,
         },
         full: true,
     });
@@ -4193,17 +4264,32 @@ mod tests {
         );
         assert_eq!(
             &reply[24..28],
-            &[0, 128, 0, 64],
-            "the framebuffer is the requested mode's pixels"
+            &[0, 64, 0, 32],
+            "the client addresses the display's points; the density carries the pixels"
         );
-        // The media probes follow the layout, one record each, echoing the
-        // selected mode record.
-        for encoding in [0x453u32, 0x455, 0x456] {
-            let mut probe = vec![0u8; 50];
-            client_reader.read(&mut client, &mut probe).unwrap();
-            assert_eq!(&probe[..4], &[0, 0, 0, 1], "one rectangle");
-            assert_eq!(&probe[12..16], &encoding.to_be_bytes(), "probe encoding");
+        // The media announcements follow the layout, one record each: the
+        // RTP ports, the tile stream ids, the keyboard layout and the
+        // machine's identity.
+        let mut announcements = [vec![0u8; 54], vec![0u8; 38], vec![0u8; 49], vec![0u8; 63]];
+        let mut encodings = [0u32; 4];
+        for (message, encoding) in announcements.iter_mut().zip(encodings.iter_mut()) {
+            client_reader.read(&mut client, message).unwrap();
+            assert_eq!(&message[..4], &[0, 0, 0, 1], "one rectangle");
+            *encoding = u32::from_be_bytes(message[12..16].try_into().unwrap());
         }
+        assert_eq!(
+            encodings,
+            [0x3f2, 0x453, 0x455, 0x456],
+            "the media announcements' pseudo-encodings"
+        );
+        // The RTP ports travel in the 1010 announcement.
+        assert_eq!(&announcements[0][26..28], &[0x17, 0x0c], "audio port 5900");
+        assert_eq!(&announcements[0][32..34], &[0x17, 0x0d], "video port 5901");
+        assert_eq!(
+            &announcements[2][26..49],
+            b"com.apple.keylayout.ABC",
+            "the keyboard layout"
+        );
 
         // The viewer selects the virtual display we announced; it must be
         // accepted rather than closing the session.
@@ -4241,10 +4327,8 @@ mod tests {
         let mut wire = std::io::Cursor::new(Vec::new());
         client_writer.write(&mut wire, &scale).unwrap();
         client.write_all(&wire.into_inner()).unwrap();
-        // The virtual display resizes the addressed framebuffer first.
-        let mut resize = [0u8; 16];
-        client_reader.read(&mut client, &mut resize).unwrap();
-        assert_eq!(&resize[12..16], &[0xff, 0xff, 0xff, 0x21], "DesktopSize");
+        // The virtual display already sized the addressed framebuffer, so
+        // the reply is the layout alone.
         let mut reply = vec![0u8; 94];
         client_reader.read(&mut client, &mut reply).unwrap();
         assert_eq!(

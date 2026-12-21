@@ -39,6 +39,30 @@ use super::auth::{AuthenticationConfig, load_apple_dh_authentication};
 /// How long the session is observed before the tool exits.
 const OBSERVE: Duration = Duration::from_secs(20);
 
+/// How long a handshake step may take: the server computes its DH share and
+/// may prompt before answering.
+const HANDSHAKE: Duration = Duration::from_secs(15);
+
+/// A live, authenticated session ready to exchange record layer messages.
+struct Session {
+    stream: TcpStream,
+    writer: AppleRecordLayer,
+    reader: AppleRecordLayer,
+}
+
+/// How the shared secret becomes the 16-byte login key. This project's own
+/// server pads the share to its field and takes the MD5; a larger exchange
+/// may fold the share differently.
+#[derive(Clone, Copy)]
+enum Kdf {
+    /// MD5 of the share padded with leading zeros to the key size.
+    PadToKey,
+    /// MD5 of the low 256 bytes of the share.
+    Low256,
+    /// MD5 of the high 256 bytes of the share.
+    High256,
+}
+
 /// Run one discovery session against `address`.
 ///
 /// `password_path` points at the server's own username/password file, the
@@ -55,8 +79,112 @@ pub fn discover(address: &str, password_path: &Path) -> io::Result<()> {
         }
     };
 
+    // The server's DH hello has been seen in two layouts: the fields this
+    // project writes itself (generator, key size in bytes) and, against
+    // macOS's own server, `[5, 512]` — a version field and a 512-byte
+    // (4096-bit) key. The shared secret of a 4096-bit exchange does not fit
+    // the 256-byte key derivation this project implements for 2048-bit DH,
+    // so the readings of it are tried too.
+    let mut session = None;
+    let mut last = String::new();
+    for (label, generator, key_size, kdf) in [
+        ("hello fields", None, None, Kdf::PadToKey),
+        (
+            "generator 2, hello key, MD5 over the padded share",
+            Some(2u16),
+            None,
+            Kdf::PadToKey,
+        ),
+        (
+            "generator 2, hello key, MD5 over the share's low 256",
+            Some(2u16),
+            None,
+            Kdf::Low256,
+        ),
+        (
+            "generator 2, hello key, MD5 over the share's high 256",
+            Some(2u16),
+            None,
+            Kdf::High256,
+        ),
+    ] {
+        println!("--- attempt: {label}");
+        match attempt(address, username, password, generator, key_size, kdf) {
+            Ok(live) => {
+                session = Some(live);
+                break;
+            }
+            Err(error) => {
+                last = format!("{label}: {error}");
+                println!("attempt failed: {error}");
+            }
+        }
+    }
+    let Some(mut live) = session else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("no DH reading matched the server ({last})"),
+        ));
+    };
+    println!("record layer enabled; asking for the High Performance virtual display");
+
+    send_record(
+        &mut live,
+        &set_display_configuration("Screen Sharing Virtual Display", (3840, 2160), (1920, 1080)),
+    )?;
+    send_record(
+        &mut live,
+        &set_encodings(&[
+            1010, 1011, 1002, 6, 16, -239, 1104, 1100, -223, 1101, 1105, 1107, 1109, 1110,
+        ]),
+    )?;
+
+    // Observe: every record is one server message.
+    live.stream
+        .set_read_timeout(Some(Duration::from_millis(500)))?;
+    let deadline = Instant::now() + OBSERVE;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut messages = 0usize;
+    while Instant::now() < deadline {
+        match live.reader.read(&mut live.stream, &mut buffer) {
+            Ok(0) => {
+                println!("the server closed the session");
+                break;
+            }
+            Ok(count) => {
+                messages += 1;
+                println!(
+                    "server message #{messages} ({} bytes): {}",
+                    count,
+                    describe(&buffer[..count])
+                );
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    println!("done: {messages} server messages in {OBSERVE:?}");
+    Ok(())
+}
+
+/// One connection, one authentication attempt with the given reading of the
+/// server's DH hello. `None` fields take the hello's own values.
+fn attempt(
+    address: &str,
+    username: &[u8],
+    password: &[u8],
+    generator_field: Option<u16>,
+    key_size_override: Option<usize>,
+    kdf: Kdf,
+) -> io::Result<Session> {
     let mut stream = TcpStream::connect(address)?;
-    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stream.set_read_timeout(Some(HANDSHAKE))?;
     stream.set_nodelay(true)?;
     println!("connected to {address}");
 
@@ -82,15 +210,30 @@ pub fn discover(address: &str, password_path: &Path) -> io::Result<()> {
         ));
     }
     stream.write_all(&[30])?;
+    println!("chose Apple DH (30); waiting for the DH hello");
 
     // Apple DH: the server's generator, key size, prime and public value.
     let mut hello = [0u8; 4];
     stream.read_exact(&mut hello)?;
-    let key_size = usize::from(u16::from_be_bytes([hello[2], hello[3]]));
+    println!("DH hello: {hello:?}");
+    let generator = generator_field.unwrap_or(u16::from_be_bytes([hello[0], hello[1]]));
+    let key_size =
+        key_size_override.unwrap_or(usize::from(u16::from_be_bytes([hello[2], hello[3]])));
+    println!("reading the hello as generator {generator}, {key_size}-byte key");
     let mut prime_bytes = vec![0u8; key_size];
     stream.read_exact(&mut prime_bytes)?;
     let mut server_public_bytes = vec![0u8; key_size];
     stream.read_exact(&mut server_public_bytes)?;
+    println!(
+        "DH prime head: {}, tail: {}",
+        hex(&prime_bytes[..prime_bytes.len().min(16)]),
+        hex(&prime_bytes[prime_bytes.len().saturating_sub(16)..])
+    );
+    println!(
+        "DH public head: {}, tail: {}",
+        hex(&server_public_bytes[..server_public_bytes.len().min(16)]),
+        hex(&server_public_bytes[server_public_bytes.len().saturating_sub(16)..])
+    );
 
     let prime = BoxedUint::from_be_slice(&prime_bytes, (key_size * 8) as u32)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad DH prime"))?;
@@ -102,16 +245,22 @@ pub fn discover(address: &str, password_path: &Path) -> io::Result<()> {
     let private = BoxedUint::from_be_slice(&private_bytes, 256)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad DH private key"))?
         .resize(key_size as u32 * 8);
-    let generator = BoxedUint::from(2u8).resize(key_size as u32 * 8);
+    let generator = BoxedUint::from(generator).resize(key_size as u32 * 8);
     let client_public = generator.pow_mod(&private, &odd_prime).to_be_bytes();
     let server_public = BoxedUint::from_be_slice(&server_public_bytes, (key_size * 8) as u32)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad DH public value"))?;
     let shared = server_public.pow_mod(&private, &odd_prime).to_be_bytes();
 
     // The login key wraps the credentials and later the record keys.
-    let mut shared_padded = vec![0u8; key_size];
-    shared_padded[key_size - shared.len()..].copy_from_slice(&shared);
-    let login_key = Md5::digest(&shared_padded);
+    let login_key = Md5::digest(match kdf {
+        Kdf::PadToKey => {
+            let mut padded = vec![0u8; key_size];
+            padded[key_size - shared.len()..].copy_from_slice(&shared);
+            padded
+        }
+        Kdf::Low256 => shared[shared.len().saturating_sub(256)..].to_vec(),
+        Kdf::High256 => shared[..shared.len().min(256)].to_vec(),
+    });
 
     // The credentials block: username and password in fixed 64-byte fields,
     // every block encrypted under the login key.
@@ -133,6 +282,7 @@ pub fn discover(address: &str, password_path: &Path) -> io::Result<()> {
 
     let mut result = [0u8; 4];
     stream.read_exact(&mut result)?;
+    println!("authentication result: {result:?}");
     if result != [0, 0, 0, 0] {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -183,69 +333,25 @@ pub fn discover(address: &str, password_path: &Path) -> io::Result<()> {
     cipher.decrypt_block((&mut record_key).into());
     cipher.decrypt_block((&mut record_iv).into());
 
-    let mut writer = AppleRecordLayer::new(AppleRecordKeys::new(record_key, record_iv));
+    let writer = AppleRecordLayer::new(AppleRecordKeys::new(record_key, record_iv));
     let mut reader = AppleRecordLayer::new(AppleRecordKeys::new(record_key, record_iv));
     reader.enable_read()?;
 
     // The input toggle ends the prelude; from here on the messages are
     // record layer messages in both directions.
     stream.write_all(&[0x12, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00])?;
-    println!("record layer enabled; asking for the High Performance virtual display");
-
-    send_record(
-        &mut writer,
-        &mut stream,
-        &set_display_configuration("Screen Sharing Virtual Display", (3840, 2160), (1920, 1080)),
-    )?;
-    send_record(
-        &mut writer,
-        &mut stream,
-        &set_encodings(&[
-            1010, 1011, 1002, 6, 16, -239, 1104, 1100, -223, 1101, 1105, 1107, 1109, 1110,
-        ]),
-    )?;
-
-    // Observe: every record is one server message.
-    let deadline = Instant::now() + OBSERVE;
-    let mut buffer = vec![0u8; 64 * 1024];
-    let mut messages = 0usize;
-    while Instant::now() < deadline {
-        match reader.read(&mut stream, &mut buffer) {
-            Ok(0) => {
-                println!("the server closed the session");
-                break;
-            }
-            Ok(count) => {
-                messages += 1;
-                println!(
-                    "server message #{messages} ({} bytes): {}",
-                    count,
-                    describe(&buffer[..count])
-                );
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    println!("done: {messages} server messages in {OBSERVE:?}");
-    Ok(())
+    Ok(Session {
+        stream,
+        writer,
+        reader,
+    })
 }
 
 /// Write one message as one record, the framing macOS's own viewers use.
-fn send_record(
-    writer: &mut AppleRecordLayer,
-    stream: &mut impl Write,
-    message: &[u8],
-) -> io::Result<()> {
+fn send_record(session: &mut Session, message: &[u8]) -> io::Result<()> {
     let mut wire = io::Cursor::new(Vec::new());
-    writer.write(&mut wire, message)?;
-    stream.write_all(&wire.into_inner())
+    session.writer.write(&mut wire, message)?;
+    session.stream.write_all(&wire.into_inner())
 }
 
 /// Read random bytes for the DH private value.
@@ -275,7 +381,7 @@ fn set_display_configuration(name: &str, pixels: (u32, u32), points: (u32, u32))
     payload.extend_from_slice(&0u32.to_be_bytes());
     payload.extend_from_slice(&0u16.to_be_bytes());
     // The mode list; the first carries the selection flags.
-    for (flags, width, height) in [
+    for (flags, mode_pixels, mode_points) in [
         (7u16, pixels, points),
         (0, (2880, 1800), (1440, 900)),
         (0, (3840, 2160), (1920, 1080)),
@@ -284,10 +390,10 @@ fn set_display_configuration(name: &str, pixels: (u32, u32), points: (u32, u32))
     ] {
         payload.extend_from_slice(&flags.to_be_bytes());
         payload.extend_from_slice(&0u16.to_be_bytes());
-        payload.extend_from_slice(&width.0.to_be_bytes());
-        payload.extend_from_slice(&width.1.to_be_bytes());
-        payload.extend_from_slice(&height.0.to_be_bytes());
-        payload.extend_from_slice(&height.1.to_be_bytes());
+        payload.extend_from_slice(&mode_pixels.0.to_be_bytes());
+        payload.extend_from_slice(&mode_pixels.1.to_be_bytes());
+        payload.extend_from_slice(&mode_points.0.to_be_bytes());
+        payload.extend_from_slice(&mode_points.1.to_be_bytes());
         payload.extend_from_slice(&60.0f64.to_be_bytes());
     }
     payload.extend_from_slice(&0u32.to_be_bytes());
