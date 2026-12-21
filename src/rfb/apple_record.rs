@@ -99,6 +99,17 @@ impl AppleRecordLayer {
         self.read_enabled
     }
 
+    /// The unread remainder of the current record's body. Clients write one
+    /// RFB message per record, so after a message-type byte this is the rest
+    /// of that message — which is how an unrecognized message can be traced
+    /// and skipped without losing framing.
+    pub(super) fn take_record_remainder(&mut self) -> Vec<u8> {
+        let remainder = self.read_plaintext[self.read_plaintext_at..].to_vec();
+        self.read_plaintext.clear();
+        self.read_plaintext_at = 0;
+        remainder
+    }
+
     pub(super) fn decrypt_input_block(&self, block: &mut [u8; BLOCK]) -> io::Result<()> {
         let cipher = Aes128::new_from_slice(&self.key)
             .map_err(|_| invalid("could not initialize Apple input cipher"))?;

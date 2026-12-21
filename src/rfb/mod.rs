@@ -126,6 +126,9 @@ pub struct RfbConfig {
     pub cursor_enabled: bool,
     /// Whether clipboard messages are enabled.
     pub clipboard_enabled: bool,
+    /// Experimental: advertise Apple's High Performance media capability and
+    /// trace unknown Apple client messages instead of closing the session.
+    pub enable_apple_media: bool,
     /// Maximum number of simultaneous clients.
     pub max_clients: usize,
     /// Disconnect clients with no messages and no pending update request
@@ -220,6 +223,16 @@ impl ClientStream {
             .as_mut()
             .ok_or_else(|| invalid_data("Apple record keys have not been installed"))?
             .enable_read()
+    }
+
+    /// The unread remainder of the current Apple record's body, which clients
+    /// write as exactly one RFB message. `None` outside the record layer.
+    fn take_apple_record_remainder(&mut self) -> Option<Vec<u8>> {
+        let record = self.apple_record.as_mut()?;
+        if !record.read_enabled() {
+            return None;
+        }
+        Some(record.take_record_remainder())
     }
 
     #[cfg(test)]
@@ -368,6 +381,7 @@ fn handle_client(
         extended_server_init,
         config.input_enabled,
         config.clipboard_enabled,
+        config.enable_apple_media,
         shutdown,
     )?;
 
@@ -1056,12 +1070,42 @@ fn handle_client(
                 return Err(invalid_data("Apple SetEncryption used outside Apple DH"));
             }
             other => {
+                // With the experimental Apple media advertisement the viewer
+                // may send message types this server does not implement — the
+                // High Performance media negotiation among them. Clients
+                // write one message per record, so the rest of the record is
+                // the rest of the message: trace it and keep the session,
+                // which is how the negotiation is observed in the clear.
+                if config.enable_apple_media && apple_record_enabled {
+                    drop(message);
+                    let remainder = stream.take_apple_record_remainder().unwrap_or_default();
+                    crate::log_debug!(
+                        "rfb: traced unknown Apple client message type {other:#04x} ({} bytes): {}",
+                        remainder.len(),
+                        hex_head(&remainder, 512)
+                    );
+                    continue;
+                }
                 return Err(invalid_data(format!(
                     "unsupported client message type {other}"
                 )));
             }
         }
     }
+}
+
+/// A bounded lower-case hex view of `bytes` for protocol tracing.
+fn hex_head(bytes: &[u8], max: usize) -> String {
+    use std::fmt::Write as _;
+    let shown = bytes.len().min(max);
+    let mut out = String::with_capacity(shown * 2 + 3);
+    for byte in &bytes[..shown] {
+        let _ = write!(out, "{byte:02x}");
+    }
+    if bytes.len() > shown {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Apple RFB 3.889 client message: arm or pause server-push updates.
@@ -1200,6 +1244,7 @@ fn write_server_init(
     extended: bool,
     input_enabled: bool,
     clipboard_enabled: bool,
+    enable_apple_media: bool,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
     write_all_interruptible(stream, &width.to_be_bytes(), shutdown)?;
@@ -1212,16 +1257,23 @@ fn write_server_init(
         // structure before the UTF-8 name — a zero u16, a u32 of server
         // flags, and a 16-byte bitmap of the client message types this
         // server accepts. Only the messages implemented here are listed:
-        // the viewer falls back to plain RFB for anything else.
+        // the viewer falls back to plain RFB for anything else. With
+        // `enable_apple_media` the server mirrors a macOS server's wider
+        // advertisement, flag bit 0x40 included, so the viewer attempts its
+        // High Performance media session.
         payload.extend_from_slice(&0u16.to_be_bytes());
         let flags = 0x10u32
             | if input_enabled {
                 0x02 // the user holds the control privilege
             } else {
                 0x01 // observe only; control is refused
-            };
+            }
+            | if enable_apple_media { 0x40 } else { 0x00 };
         payload.extend_from_slice(&flags.to_be_bytes());
-        payload.extend_from_slice(&apple_client_message_bitmap(clipboard_enabled));
+        payload.extend_from_slice(&apple_client_message_bitmap(
+            clipboard_enabled,
+            enable_apple_media,
+        ));
     }
     payload.extend_from_slice(name.as_bytes());
     let name_len = u32::try_from(payload.len())
@@ -1294,7 +1346,13 @@ fn map_apple_pointer_mask(mask: u8) -> u8 {
 /// Bitmap of the Apple RFB 3.889 client message types this server accepts:
 /// type `t` is bit `7 - t % 8` of byte `t / 8`. Message types left out are
 /// never sent by the viewer — notably the scroll/gesture message (0x17).
-fn apple_client_message_bitmap(clipboard_enabled: bool) -> [u8; 16] {
+///
+/// With `enable_apple_media` the bitmap covers everything a macOS server
+/// advertises (its first five bytes are `bf ee e7 2f ec`), minus the pasteboard
+/// messages when the clipboard is disabled; this server additionally accepts
+/// the Apple fetch message (0x0b). The viewer's High Performance media
+/// negotiation uses message types this server only traces.
+fn apple_client_message_bitmap(clipboard_enabled: bool, enable_apple_media: bool) -> [u8; 16] {
     let mut bitmap = [0u8; 16];
     let mut message_types = vec![
         APPLE_MSG_SET_SERVER_SCALING,
@@ -1308,10 +1366,31 @@ fn apple_client_message_bitmap(clipboard_enabled: bool) -> [u8; 16] {
     if clipboard_enabled {
         message_types.extend([0x0b, APPLE_MSG_AUTO_PASTEBOARD, 0x1f]);
     }
+    if enable_apple_media {
+        // The message types a macOS server additionally advertises.
+        message_types.extend(
+            [0x00u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0c, 0x0e]
+                .into_iter()
+                .chain(0x11..=0x12)
+                .chain([0x16, 0x17])
+                .chain([0x1a])
+                .chain(0x1c..=0x20)
+                .chain([0x22, 0x24, 0x25]),
+        );
+    }
     for message_type in message_types {
         let index = usize::from(message_type / 8);
         if let Some(byte) = bitmap.get_mut(index) {
             *byte |= 0x80 >> (message_type % 8);
+        }
+    }
+    if !clipboard_enabled && enable_apple_media {
+        // Never advertise the pasteboard messages the session will not serve.
+        for message_type in [0x0b, APPLE_MSG_AUTO_PASTEBOARD, 0x1f] {
+            let index = usize::from(message_type / 8);
+            if let Some(byte) = bitmap.get_mut(index) {
+                *byte &= !(0x80 >> (message_type % 8));
+            }
         }
     }
     bitmap
@@ -1949,6 +2028,7 @@ pub(crate) fn test_rfb_config(max_clients: usize) -> RfbConfig {
         input_enabled: false,
         cursor_enabled: false,
         clipboard_enabled: false,
+        enable_apple_media: false,
         max_clients,
         encodings: None,
         client_timeout: Duration::ZERO,
@@ -2030,6 +2110,7 @@ mod tests {
                     input_enabled: false,
                     cursor_enabled: true,
                     clipboard_enabled: false,
+                    enable_apple_media: false,
                     max_clients: 4,
                     encodings: None,
                     client_timeout: Duration::ZERO,
@@ -2354,6 +2435,7 @@ mod tests {
                     input_enabled: false,
                     cursor_enabled: false,
                     clipboard_enabled: false,
+                    enable_apple_media: false,
                     max_clients: 4,
                     encodings: None,
                     client_timeout: Duration::ZERO,
@@ -2727,6 +2809,7 @@ mod tests {
                     input_enabled: true,
                     cursor_enabled: false,
                     clipboard_enabled: true,
+                    enable_apple_media: false,
                     max_clients: 4,
                     encodings: None,
                     client_timeout: Duration::ZERO,
@@ -3081,6 +3164,7 @@ mod tests {
                     input_enabled: true,
                     cursor_enabled: false,
                     clipboard_enabled: true,
+                    enable_apple_media: false,
                     max_clients: 4,
                     encodings: None,
                     client_timeout: Duration::ZERO,
@@ -3176,6 +3260,7 @@ mod tests {
                 input_enabled: false,
                 cursor_enabled: false,
                 clipboard_enabled: false,
+                enable_apple_media: false,
                 max_clients: 4,
                 encodings: None,
                 client_timeout: Duration::ZERO,
@@ -3255,6 +3340,7 @@ mod tests {
                     input_enabled: false,
                     cursor_enabled: false,
                     clipboard_enabled: false,
+                    enable_apple_media: false,
                     max_clients: 4,
                     encodings: None,
                     client_timeout: Duration::ZERO,
@@ -3343,6 +3429,7 @@ mod tests {
                 input_enabled: false,
                 cursor_enabled: false,
                 clipboard_enabled: false,
+                enable_apple_media: false,
                 max_clients: 4,
                 client_timeout: Duration::ZERO,
                 handshake_timeout: Duration::from_secs(60),
@@ -3445,6 +3532,7 @@ mod tests {
                 input_enabled: false,
                 cursor_enabled: false,
                 clipboard_enabled: false,
+                enable_apple_media: false,
                 max_clients: 4,
                 client_timeout: Duration::ZERO,
                 handshake_timeout: Duration::from_secs(60),
@@ -3523,6 +3611,7 @@ mod tests {
                 input_enabled: false,
                 cursor_enabled: false,
                 clipboard_enabled: false,
+                enable_apple_media: false,
                 max_clients: 4,
                 client_timeout: Duration::from_secs(1),
                 handshake_timeout: Duration::from_secs(60),
@@ -3629,6 +3718,7 @@ mod tests {
         width: u32,
         height: u32,
         input_enabled: bool,
+        enable_apple_media: bool,
     ) -> (
         std::net::SocketAddr,
         thread::JoinHandle<()>,
@@ -3664,6 +3754,7 @@ mod tests {
                     input_enabled,
                     cursor_enabled: false,
                     clipboard_enabled: true,
+                    enable_apple_media,
                     max_clients: 4,
                     encodings: None,
                     client_timeout: Duration::ZERO,
@@ -3704,6 +3795,7 @@ mod tests {
     fn drive_apple_prelude(
         address: std::net::SocketAddr,
         input_enabled: bool,
+        enable_apple_media: bool,
     ) -> (TcpStream, [u8; 16]) {
         use aes::Aes128;
         use aes::cipher::{BlockCipherEncrypt, KeyInit as AesKeyInit};
@@ -3774,23 +3866,35 @@ mod tests {
         client.read_exact(&mut payload).unwrap();
         assert_eq!(&payload[0..2], &[0, 0], "structure starts with a zero u16");
         let flags = u32::from_be_bytes(payload[2..6].try_into().unwrap());
-        let expected_flags = 0x10u32 | if input_enabled { 0x02 } else { 0x01 };
+        let expected_flags = 0x10u32
+            | if input_enabled { 0x02 } else { 0x01 }
+            | if enable_apple_media { 0x40 } else { 0x00 };
         assert_eq!(
             flags, expected_flags,
             "extended flag set, session state matches input_enabled"
         );
         let bitmap = &payload[6..22];
-        assert_eq!(
-            bitmap[1], 0xf4,
-            "SetServerScaling, SetMode, AutoFrameBufferUpdate, SetDisplay, and Apple fetch accepted"
-        );
-        assert_eq!(
-            bitmap[2], 0xa4,
-            "EncryptedInputEvent, SetEncryption, and Apple clipboard accepted"
-        );
-        assert_eq!(bitmap[3], 0x01, "Apple pasteboard archive accepted");
-        assert_ne!(bitmap[2] & 0x20, 0, "SetEncryption is accepted");
-        assert_eq!(bitmap[4], 0x40, "ViewerInfo accepted");
+        if enable_apple_media {
+            // Everything a macOS server lists (`bf ee e7 2f ec`), plus this
+            // server's Apple pasteboard fetch (0x0b) in byte 1.
+            assert_eq!(
+                &bitmap[..5],
+                &[0xbf, 0xfe, 0xe7, 0x2f, 0xec],
+                "the media advertisement covers a macOS server's message types"
+            );
+        } else {
+            assert_eq!(
+                bitmap[1], 0xf4,
+                "SetServerScaling, SetMode, AutoFrameBufferUpdate, SetDisplay, and Apple fetch accepted"
+            );
+            assert_eq!(
+                bitmap[2], 0xa4,
+                "EncryptedInputEvent, SetEncryption, and Apple clipboard accepted"
+            );
+            assert_eq!(bitmap[3], 0x01, "Apple pasteboard archive accepted");
+            assert_ne!(bitmap[2] & 0x20, 0, "SetEncryption is accepted");
+            assert_eq!(bitmap[4], 0x40, "ViewerInfo accepted");
+        }
         assert_eq!(&payload[22..], b"test");
 
         // The viewer's cleartext prelude.
@@ -3805,6 +3909,70 @@ mod tests {
         (client, key.into())
     }
 
+    /// The experimental Apple media advertisement mirrors a macOS server's
+    /// ServerInit, and an unknown Apple message is traced from the record it
+    /// arrives in and skipped: clients write one message per record, so the
+    /// session survives the viewer's High Performance negotiation instead of
+    /// closing on the first message type this server does not implement.
+    #[test]
+    fn apple_media_advertisement_traces_unknown_messages() {
+        use aes::Aes128;
+        use aes::cipher::{BlockCipherDecrypt, KeyInit};
+
+        let (address, server, _store, _input_rx, _clipboard_rx, _clipboard_tx) =
+            spawn_apple_server(64, 32, true, true);
+        let (mut client, login_key) = drive_apple_prelude(address, true, true);
+
+        // SetEncryption(1), the rekey the viewer waits for, and the input
+        // toggle that starts the record layer.
+        client
+            .write_all(&[0x12, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1])
+            .unwrap();
+        let mut rekey_update = [0u8; 52];
+        client.read_exact(&mut rekey_update).unwrap();
+        let wrapping_cipher = Aes128::new_from_slice(&login_key).unwrap();
+        let mut record_key: [u8; 16] = rekey_update[20..36].try_into().unwrap();
+        let mut record_iv: [u8; 16] = rekey_update[36..52].try_into().unwrap();
+        wrapping_cipher.decrypt_block((&mut record_key).into());
+        wrapping_cipher.decrypt_block((&mut record_iv).into());
+        let mut client_writer = AppleRecordLayer::new(AppleRecordKeys::new(record_key, record_iv));
+        let mut client_reader = AppleRecordLayer::new(AppleRecordKeys::new(record_key, record_iv));
+        client_reader.enable_read().unwrap();
+        client.write_all(&[0x12, 0, 0, 2, 0, 1, 0, 0]).unwrap();
+
+        // The metadata burst: the layout, then the full frame at 1:1.
+        let mut burst_layout = vec![0u8; 94];
+        client_reader.read(&mut client, &mut burst_layout).unwrap();
+        let mut burst_frame = vec![0u8; 4 + 12 + 64 * 32 * 4];
+        client_reader.read(&mut client, &mut burst_frame).unwrap();
+
+        // An unknown message type of the kind the media negotiation uses:
+        // SetDisplayConfiguration (0x1d) with a made-up body.
+        let mut unknown = vec![0x1du8, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01];
+        unknown.extend_from_slice(&[0xa5; 23]);
+        let mut wire = std::io::Cursor::new(Vec::new());
+        client_writer.write(&mut wire, &unknown).unwrap();
+        client.write_all(&wire.into_inner()).unwrap();
+
+        // A known message afterwards is answered, which proves the session
+        // stayed in sync with the record framing instead of closing.
+        let mut scale = vec![0x08u8, 0x00];
+        scale.extend_from_slice(&1.0f64.to_be_bytes());
+        let mut wire = std::io::Cursor::new(Vec::new());
+        client_writer.write(&mut wire, &scale).unwrap();
+        client.write_all(&wire.into_inner()).unwrap();
+        let mut reply = vec![0u8; 94];
+        client_reader.read(&mut client, &mut reply).unwrap();
+        assert_eq!(
+            &reply[12..16],
+            &0x451u32.to_be_bytes(),
+            "the session survived the unknown message and answered a known one"
+        );
+
+        drop(client);
+        server.join().unwrap();
+    }
+
     /// Apple viewers arm server-push updates instead of keeping a request
     /// pending; the server must push the framed changes without being asked.
     #[test]
@@ -3812,8 +3980,8 @@ mod tests {
         let width = 64u32;
         let height = 32u32;
         let (address, server, store, _input_rx, _clipboard_rx, _clipboard_tx) =
-            spawn_apple_server(width, height, false);
-        let (mut client, _key) = drive_apple_prelude(address, false);
+            spawn_apple_server(width, height, false, false);
+        let (mut client, _key) = drive_apple_prelude(address, false, false);
 
         let arm = |interval: u32| {
             // type, pad, u16 version, u32 interval, armed rectangle.
@@ -3863,8 +4031,8 @@ mod tests {
         use aes::cipher::{BlockCipherDecrypt, KeyInit};
 
         let (address, server, store, mut input_rx, _clipboard_rx, _clipboard_tx) =
-            spawn_apple_server(64, 32, true);
-        let (mut client, login_key) = drive_apple_prelude(address, true);
+            spawn_apple_server(64, 32, true, false);
+        let (mut client, login_key) = drive_apple_prelude(address, true, false);
 
         // SetEncryption(1), version 1, one offered record method: AES-CBC.
         client
@@ -4000,8 +4168,8 @@ mod tests {
         use aes::cipher::{BlockCipherDecrypt, KeyInit};
 
         let (address, server, _store, mut input_rx, _clipboard_rx, _clipboard_tx) =
-            spawn_apple_server(64, 32, true);
-        let (mut client, login_key) = drive_apple_prelude(address, true);
+            spawn_apple_server(64, 32, true, false);
+        let (mut client, login_key) = drive_apple_prelude(address, true, false);
 
         client
             .write_all(&[0x12, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1])
@@ -4093,8 +4261,8 @@ mod tests {
     #[test]
     fn apple_update_arming_rejects_invalid_rectangles() {
         let (address, server, _store, _input_rx, _clipboard_rx, _clipboard_tx) =
-            spawn_apple_server(64, 32, false);
-        let (mut client, _key) = drive_apple_prelude(address, false);
+            spawn_apple_server(64, 32, false, false);
+        let (mut client, _key) = drive_apple_prelude(address, false, false);
 
         // Zero width and then an out-of-bounds rectangle.
         for (w, h) in [(0u16, 32u16), (65, 32)] {
@@ -4129,8 +4297,8 @@ mod tests {
     #[test]
     fn apple_set_encryption_rejects_an_unsupported_method() {
         let (address, server, _store, _input_rx, _clipboard_rx, _clipboard_tx) =
-            spawn_apple_server(64, 32, false);
-        let (mut client, _key) = drive_apple_prelude(address, false);
+            spawn_apple_server(64, 32, false, false);
+        let (mut client, _key) = drive_apple_prelude(address, false, false);
 
         client
             .write_all(&[0x12, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 2])
@@ -4153,8 +4321,8 @@ mod tests {
     #[test]
     fn apple_pasteboard_archives_flow_in_both_directions() {
         let (address, server, _store, _input_rx, mut remote_rx, local_tx) =
-            spawn_apple_server(64, 32, false);
-        let (mut client, _key) = drive_apple_prelude(address, false);
+            spawn_apple_server(64, 32, false, false);
+        let (mut client, _key) = drive_apple_prelude(address, false, false);
 
         // Local desktop clipboard changes are sent using Apple's archive
         // notification, not standard RFB ServerCutText.
@@ -4228,8 +4396,8 @@ mod tests {
         use aes::cipher::{BlockCipherEncrypt, KeyInit as AesKeyInit};
 
         let (address, server, _store, mut input_rx, _clipboard_rx, _clipboard_tx) =
-            spawn_apple_server(64, 32, true);
-        let (mut client, key) = drive_apple_prelude(address, true);
+            spawn_apple_server(64, 32, true, false);
+        let (mut client, key) = drive_apple_prelude(address, true, false);
         let cipher = Aes128::new_from_slice(&key).unwrap();
         let send_event = |client: &mut TcpStream, mut block: [u8; 16]| {
             let mut aes_block = aes::Block::default();

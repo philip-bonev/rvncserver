@@ -169,6 +169,9 @@ pub struct Config {
     pub enable_cursor: bool,
     /// Request portal permission for bidirectional clipboard sharing.
     pub enable_clipboard: bool,
+    /// Advertise Apple's High Performance media capability and trace unknown
+    /// Apple client messages instead of closing the session (experimental).
+    pub enable_apple_media: bool,
     /// Maximum number of simultaneous RFB clients.
     pub max_clients: usize,
     /// Disconnect clients with no messages and no pending update request
@@ -296,6 +299,7 @@ struct FileConfig {
     enable_input: Option<bool>,
     enable_cursor: Option<bool>,
     enable_clipboard: Option<bool>,
+    enable_apple_media: Option<bool>,
     max_clients: Option<usize>,
     client_timeout: Option<u64>,
     handshake_timeout: Option<u64>,
@@ -331,6 +335,7 @@ where
     let mut enable_input = false;
     let mut enable_cursor = false;
     let mut enable_clipboard = false;
+    let mut enable_apple_media = false;
     let mut max_clients = DEFAULT_MAX_CLIENTS;
     let mut client_timeout = DEFAULT_CLIENT_TIMEOUT;
     let mut handshake_timeout = DEFAULT_HANDSHAKE_TIMEOUT;
@@ -356,6 +361,7 @@ where
     let mut enable_input_set = false;
     let mut enable_cursor_set = false;
     let mut enable_clipboard_set = false;
+    let mut enable_apple_media_set = false;
     let mut max_clients_set = false;
     let mut client_timeout_set = false;
     let mut handshake_timeout_set = false;
@@ -696,6 +702,28 @@ where
                 enable_clipboard_set = true;
                 enable_clipboard = false;
             }
+            "--enable-apple-media" => {
+                if inline_value.is_some() {
+                    return Err(CliError::UnknownArgument(raw));
+                }
+                if enable_apple_media_set {
+                    return Err(CliError::DuplicateOption("--enable-apple-media"));
+                }
+                enable_apple_media_set = true;
+                enable_apple_media = true;
+            }
+            "--disable-apple-media" => {
+                if inline_value.is_some() {
+                    return Err(CliError::UnknownArgument(raw));
+                }
+                if enable_apple_media_set {
+                    return Err(CliError::DuplicateOption(
+                        "--enable-apple-media/--disable-apple-media",
+                    ));
+                }
+                enable_apple_media_set = true;
+                enable_apple_media = false;
+            }
             "--encodings" => {
                 if encodings_set {
                     return Err(CliError::DuplicateOption("--encodings"));
@@ -748,6 +776,9 @@ where
     }
     if !enable_clipboard_set {
         enable_clipboard = file_config.enable_clipboard.unwrap_or(false);
+    }
+    if !enable_apple_media_set {
+        enable_apple_media = file_config.enable_apple_media.unwrap_or(false);
     }
     if !max_clients_set {
         max_clients = file_config.max_clients.unwrap_or(DEFAULT_MAX_CLIENTS);
@@ -958,6 +989,7 @@ where
         enable_input,
         enable_cursor,
         enable_clipboard,
+        enable_apple_media,
         max_clients,
         client_timeout,
         handshake_timeout,
@@ -1162,6 +1194,9 @@ Options:
   --disable-cursor         Disable separate cursor updates from the config file
   --enable-clipboard       Request portal permission for clipboard sharing
   --disable-clipboard      Disable clipboard sharing from the config file
+  --enable-apple-media     Experimental: advertise Apple's High Performance media
+                           capability and trace unknown Apple messages
+  --disable-apple-media    Disable Apple media advertisement from the config file
   --encodings <LIST>       Allowed encodings, comma-separated (must include raw)
                            Names: raw, hextile, tight, zlib, zrle, copyrect
   -h, --help               Print this help
@@ -1223,6 +1258,7 @@ mod tests {
         assert!(!config.enable_input);
         assert!(!config.enable_cursor);
         assert!(!config.enable_clipboard);
+        assert!(!config.enable_apple_media);
         assert_eq!(config.max_clients, 4);
         assert_eq!(config.compression_level, 6);
         assert_eq!(config.scale_filter, ScaleFilter::Bilinear);
@@ -1347,6 +1383,18 @@ mod tests {
             config.capture_probe,
             Some(PathBuf::from("/tmp/capture.ppm"))
         );
+    }
+
+    #[test]
+    fn parses_and_validates_apple_media_flag() {
+        assert!(config(&["--enable-apple-media"]).enable_apple_media);
+        assert!(!config(&["--disable-apple-media"]).enable_apple_media);
+        assert!(parse(&["--enable-apple-media=true"]).is_err());
+        assert!(
+            parse(&["--enable-apple-media", "--disable-apple-media"]).is_err(),
+            "conflicting values are rejected"
+        );
+        assert!(parse(&["--enable-apple-media", "--enable-apple-media"]).is_err());
     }
 
     #[test]

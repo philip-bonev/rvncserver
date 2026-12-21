@@ -196,6 +196,7 @@ pub async fn run(config: Config, on_started: &dyn Fn()) -> Result<(), AppError> 
             input_enabled: config.enable_input,
             cursor_enabled: config.enable_cursor,
             clipboard_enabled,
+            enable_apple_media: config.enable_apple_media,
             max_clients: config.max_clients,
             client_timeout: Duration::from_secs(config.client_timeout),
             handshake_timeout: Duration::from_secs(config.handshake_timeout),

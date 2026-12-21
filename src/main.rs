@@ -709,6 +709,7 @@ fn active_config_json(config: &Config) -> io::Result<String> {
         "enable_input": config.enable_input,
         "enable_cursor": config.enable_cursor,
         "enable_clipboard": config.enable_clipboard,
+        "enable_apple_media": config.enable_apple_media,
         "max_clients": config.max_clients,
         "client_timeout": config.client_timeout,
         "handshake_timeout": config.handshake_timeout,

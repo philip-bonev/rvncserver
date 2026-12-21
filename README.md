@@ -137,6 +137,17 @@ enough for most sessions; `bicubic` and `lanczos3` are sharper, `mitchell` and
 resampled, so the cost follows the on-screen change rather than the desktop
 size.
 
+For protocol work on Apple's High Performance media session there is an
+experimental `--enable-apple-media` flag (or `"enable_apple_media"` in JSON).
+It mirrors a macOS server's ServerInit advertisement — flag bit `0x40` and the
+wide client-message bitmap — so the viewer attempts its media negotiation, and
+it traces Apple client message types this server does not implement instead of
+closing the session: clients write one message per encrypted record, so the
+rest of the record is the rest of the message, and it is logged as a bounded
+hex dump at `debug` level. The trace can contain whatever the client put in
+the message. Known input and clipboard messages are never dumped. A message
+larger than one record can still desynchronize the session.
+
 By default, settings are loaded from `$XDG_CONFIG_HOME/rvncserver/config.json`
 or `~/.config/rvncserver/config.json`. Pass `--config <PATH>` to select another
 file. Command-line options override values from JSON. Paths in the JSON file are
@@ -461,7 +472,9 @@ fill and JPEG rectangles do not use it.
   in the unscaled framebuffer. The
   gesture/scroll extension (message 0x17) remains unsupported. Without
   client-requested `SetEncryption`, session traffic remains unencrypted after
-  login.
+  login. The High Performance media session (video/audio RTP streams) is not
+  implemented; `--enable-apple-media` only advertises and traces it while its
+  negotiation is being studied.
   Verified live with macOS Screen Sharing in December 2026 in Standard mode:
   login, the encrypted record layer, display layout, server-side scaling,
   framebuffer updates, cursor and pointer input all work in a stable session.
