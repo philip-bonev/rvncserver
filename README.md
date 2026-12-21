@@ -141,15 +141,24 @@ For protocol work on Apple's High Performance media session there is an
 experimental `--enable-apple-media` flag (or `"enable_apple_media"` in JSON).
 It mirrors a macOS server's ServerInit advertisement — flag bit `0x40` and the
 wide client-message bitmap — so the viewer attempts its media negotiation. The
-virtual display request (`SetDisplayConfiguration`, 0x1d) is read and logged
-but not acted upon: the session keeps streaming the captured framebuffer in
-its place. Message types this server does not implement are traced instead of
+virtual display request (`SetDisplayConfiguration`, 0x1d) is answered with a
+display layout announcing the requested virtual display — screen 2, off the
+console session, at the selected mode's pixel size and density — while the
+captured framebuffer stands in for it at the ratio between the two. Message types this server does not implement are traced instead of
 closing the session: clients write one message per encrypted record, so the
 rest of the record is the rest of the message, and it is logged as a bounded
 hex dump at `debug` level. The trace can contain whatever the client put in
 the message. Known input and clipboard messages are never dumped. A message
 larger than one record, or an unknown message before the record layer starts,
 can still desynchronize or close the session.
+
+For studying what a real Apple server sends there is also an experimental
+`--apple-discover <HOST:PORT>` mode. It connects to a macOS screen sharing
+server as a client with Apple DH authentication (`--password-file` points at
+that server's own credentials), asks for the High Performance virtual
+display, and prints every message the server sends — in the clear, because
+the session keys are the client's own. The observations made with it are what
+the server side is built against.
 
 By default, settings are loaded from `$XDG_CONFIG_HOME/rvncserver/config.json`
 or `~/.config/rvncserver/config.json`. Pass `--config <PATH>` to select another

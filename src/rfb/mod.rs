@@ -36,6 +36,8 @@ mod security;
 mod tight;
 mod zrle;
 
+pub mod apple_discover;
+
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -429,6 +431,13 @@ fn handle_client(
     // The screen Apple's display layout reports as being sent; SetDisplay
     // switches it, and the layout echoes it back as the confirmation.
     let mut apple_current_display = 1u32;
+    // The virtual display's pixels over the captured frame's: the client
+    // addresses the virtual display, and the rendered scale is its factor
+    // applied to that display. Pointer coordinates arrive in the virtual
+    // display's own pixels and map by this ratio alone.
+    let mut apple_virtual_ratio = 1.0f64;
+    let mut apple_virtual_points: Option<(u16, u16)> = None;
+    let mut apple_client_scale = 1.0f64;
     let mut held_input = if config.input_enabled {
         input_tx.map(|sender| ClientInputGuard::new(sender, shutdown))
     } else {
@@ -554,7 +563,12 @@ fn handle_client(
                 // that lists DisplayInfo or the layout encoding.
                 if apple_metadata && apple_record_enabled {
                     let (width, height) = update_state.session_size;
-                    let layout = apple_layout_for(store, &update_state, apple_current_display)?;
+                    let layout = apple_layout_for(
+                        store,
+                        &update_state,
+                        apple_current_display,
+                        (apple_virtual_points, apple_virtual_ratio),
+                    )?;
                     write_all_interruptible(&mut stream, &layout, shutdown)?;
                     crate::log_debug!("rfb: sent Apple display layout {width}x{height}");
                     update_state.repaint_owed = true;
@@ -637,7 +651,7 @@ fn handle_client(
                         pointer_input_warned = true;
                     }
                 } else if let Some(held_input) = &mut held_input {
-                    let (frame_x, frame_y) = to_frame_position(x, y, update_state.scale);
+                    let (frame_x, frame_y) = to_frame_position(x, y, apple_virtual_ratio);
                     held_input.pointer(frame_x, frame_y, buttons)?;
                 } else if !pointer_input_warned {
                     crate::log_debug!("rfb: pointer input is disabled; event ignored");
@@ -913,7 +927,7 @@ fn handle_client(
                                 pointer_input_warned = true;
                             }
                         } else if let Some(held_input) = &mut held_input {
-                            let (frame_x, frame_y) = to_frame_position(x, y, update_state.scale);
+                            let (frame_x, frame_y) = to_frame_position(x, y, apple_virtual_ratio);
                             held_input.pointer(frame_x, frame_y, buttons)?;
                         } else if !pointer_input_warned {
                             crate::log_debug!("rfb: pointer input is disabled; event ignored");
@@ -945,8 +959,11 @@ fn handle_client(
                 }
                 // macOS renders the framebuffer at the factor before encoding
                 // it: the client's framebuffer shrinks to it and the layout
-                // reports the applied factor.
-                update_state.scale = scale;
+                // reports the applied factor. The factor applies to the
+                // virtual display; the frame is rendered at the ratio between
+                // the two.
+                apple_client_scale = scale;
+                update_state.scale = scale * apple_virtual_ratio;
                 update_state.repaint_owed = true;
                 crate::log_info!("rfb: Apple SetServerScaling {scale}");
                 let (_, frame) = store
@@ -954,7 +971,12 @@ fn handle_client(
                     .ok_or_else(|| invalid_data("framebuffer is unavailable"))?;
                 sync_session_size(&mut stream, &mut update_state, &frame, shutdown)?;
                 let (width, height) = update_state.session_size;
-                let layout = apple_layout_for(store, &update_state, apple_current_display)?;
+                let layout = apple_layout_for(
+                    store,
+                    &update_state,
+                    apple_current_display,
+                    (apple_virtual_points, apple_virtual_ratio),
+                )?;
                 write_all_interruptible(&mut stream, &layout, shutdown)?;
                 crate::log_debug!("rfb: sent Apple display layout {width}x{height}");
                 queue_full_refresh(&mut update_state);
@@ -975,7 +997,9 @@ fn handle_client(
                 );
                 if combine_all {
                     apple_current_display = u32::MAX;
-                } else if id == 1 {
+                } else if id == 1 || (config.enable_apple_media && id == 2) {
+                    // Display 2 is the virtual display this server announced
+                    // in its SetDisplayConfiguration answer.
                     apple_current_display = id;
                 } else {
                     return Err(invalid_data(format!(
@@ -1056,7 +1080,12 @@ fn handle_client(
                         // must be read first, and pushing megabytes of pixels
                         // here leaves its messages sitting unread.
                         let (width, height) = update_state.session_size;
-                        let layout = apple_layout_for(store, &update_state, apple_current_display)?;
+                        let layout = apple_layout_for(
+                            store,
+                            &update_state,
+                            apple_current_display,
+                            (apple_virtual_points, apple_virtual_ratio),
+                        )?;
                         write_all_interruptible(&mut stream, &layout, shutdown)?;
                         crate::log_debug!("rfb: sent Apple display layout {width}x{height}");
                         update_state.repaint_owed = true;
@@ -1105,6 +1134,95 @@ fn handle_client(
                     "rfb: Apple SetDisplayConfiguration {length} bytes, display {name:?}: {}",
                     hex_head(&payload, 96)
                 );
+                drop(message);
+                // Answer with the layout for the virtual display: the first
+                // (selected) mode at its own pixel size, on a screen of its
+                // own and off the console session. The captured frame stands
+                // in for the virtual display: the client's factor applies to
+                // the requested mode and the frame is rendered at the ratio
+                // between them. macOS answers the same request the same way —
+                // the viewer follows with its media offer once the display
+                // exists. Without the experimental advertisement there is no
+                // virtual display to announce.
+                if !config.enable_apple_media {
+                    continue;
+                }
+                // The selected mode record: u16 flags, u16 id, then the pixel
+                // and point sizes and the refresh rate.
+                let mode = payload.get(160..188).map(|record| {
+                    let u32_at = |at: usize| {
+                        u32::from_be_bytes([
+                            record[at],
+                            record[at + 1],
+                            record[at + 2],
+                            record[at + 3],
+                        ])
+                    };
+                    (u32_at(4), u32_at(8), u32_at(12), u32_at(16))
+                });
+                let (_, frame) = store
+                    .latest()
+                    .ok_or_else(|| invalid_data("framebuffer is unavailable"))?;
+                let mut logical = update_state.session_size;
+                if let Some((px_w, px_h, pt_w, pt_h)) = mode {
+                    let ratio_x = f64::from(px_w) / f64::from(frame.width);
+                    let ratio_y = f64::from(px_h) / f64::from(frame.height);
+                    // A uniform ratio between the requested pixels and the
+                    // captured frame; any other mode keeps the honest size.
+                    if px_w > 0
+                        && px_h > 0
+                        && pt_w > 0
+                        && pt_h > 0
+                        && px_w <= u32::from(u16::MAX)
+                        && px_h <= u32::from(u16::MAX)
+                        && pt_w <= u32::from(u16::MAX)
+                        && pt_h <= u32::from(u16::MAX)
+                        && ratio_x > 0.0
+                        && (ratio_x - ratio_y).abs() <= ratio_x * 0.01
+                    {
+                        apple_virtual_ratio = ratio_x;
+                        apple_virtual_points = Some((pt_w as u16, pt_h as u16));
+                        update_state.scale = apple_client_scale * apple_virtual_ratio;
+                        logical = (pt_w as u16, pt_h as u16);
+                    }
+                }
+                apple_current_display = 2;
+                let framebuffer = encoding::scaled_size(&frame, update_state.scale)?;
+                let layout = apple_display_layout_update(
+                    logical,
+                    framebuffer,
+                    2,
+                    apple_client_scale,
+                    0,
+                    2,
+                    apple_virtual_ratio,
+                )?;
+                write_all_interruptible(&mut stream, &layout, shutdown)?;
+                crate::log_debug!(
+                    "rfb: answered SetDisplayConfiguration with the virtual display {}x{} ({}x{} px, ratio {})",
+                    logical.0,
+                    logical.1,
+                    framebuffer.0,
+                    framebuffer.1,
+                    apple_virtual_ratio
+                );
+                // Probe the media pseudo-encodings the viewer lists with the
+                // selected mode record: the shape of the configuration
+                // messages a macOS server sends after the layout. The
+                // viewer's media offer is what reveals the rest of the
+                // format.
+                if let Some(record) = payload.get(160..188) {
+                    // The message opens with a version field — the request's
+                    // own is 1 — and the rest echoes the selected mode.
+                    let mut mode_record = [0u8; 28];
+                    mode_record.copy_from_slice(record);
+                    mode_record[0..2].copy_from_slice(&1u16.to_be_bytes());
+                    for encoding in [0x453u32, 0x455, 0x456] {
+                        let probe = apple_media_probe_update(encoding, &mode_record);
+                        write_all_interruptible(&mut stream, &probe, shutdown)?;
+                        crate::log_debug!("rfb: sent Apple media probe for encoding {encoding:#x}");
+                    }
+                }
             }
             // With the experimental Apple media advertisement the viewer
             // may send message types this server does not implement — the
@@ -1186,11 +1304,29 @@ const APPLE_MSG_SET_ENCRYPTION: u8 = 0x12;
 /// `logical` is the desktop in points and `framebuffer` the pixels the client
 /// addresses: the frame rendered at the applied `SetServerScaling` factor,
 /// which the display record reports as the viewer's scale.
+/// A one-rectangle metadata update in the shape Apple's own display metadata
+/// takes, here carrying one of the media pseudo-encodings the viewer lists
+/// and echoing the selected display mode record back — the shape of the
+/// 80-byte configuration messages a macOS server sends after the display
+/// layout. The viewer's own media offer is what reveals the rest.
+fn apple_media_probe_update(encoding: u32, mode: &[u8; 28]) -> Vec<u8> {
+    let mut update = Vec::with_capacity(4 + 8 + 4 + 2 + mode.len());
+    update.extend_from_slice(&[0, 0, 0, 1]); // one rectangle
+    update.extend_from_slice(&[0; 8]); // zero geometry
+    update.extend_from_slice(&encoding.to_be_bytes());
+    update.extend_from_slice(&u16::try_from(mode.len()).unwrap_or(0).to_be_bytes());
+    update.extend_from_slice(mode);
+    update
+}
+
 fn apple_display_layout_update(
     logical: (u16, u16),
     framebuffer: (u16, u16),
     current: u32,
     viewer_scale: f64,
+    session_flags: u32,
+    display_id: u32,
+    density: f64,
 ) -> io::Result<Vec<u8>> {
     const LAYOUT_HEAD: usize = 0x14;
     const LAYOUT_RECORD: usize = 0x38;
@@ -1204,14 +1340,14 @@ fn apple_display_layout_update(
     // (bit 2: on console) and the display count.
     let current_be = current.to_be_bytes();
     payload[10..14].copy_from_slice(current_be.as_slice());
-    payload[14..18].copy_from_slice(&4u32.to_be_bytes());
+    payload[14..18].copy_from_slice(&session_flags.to_be_bytes());
     payload[18..20].copy_from_slice(&1u16.to_be_bytes());
 
     let mut display = vec![0u8; LAYOUT_RECORD];
     // Native density and the server-side scale applied to it.
-    display[0x00..0x08].copy_from_slice(&1.0f64.to_be_bytes());
+    display[0x00..0x08].copy_from_slice(&density.to_be_bytes());
     display[0x08..0x10].copy_from_slice(&viewer_scale.to_be_bytes());
-    display[0x10..0x14].copy_from_slice(&1u32.to_be_bytes());
+    display[0x10..0x14].copy_from_slice(&display_id.to_be_bytes());
     // Logical and backing bounds as (top, left, bottom, right) edges.
     display[0x18..0x1a].copy_from_slice(&logical.1.to_be_bytes());
     display[0x1a..0x1c].copy_from_slice(&logical.0.to_be_bytes());
@@ -1236,22 +1372,34 @@ fn apple_display_layout_update(
 }
 
 /// The layout report for the session's one display, sized as the client
-/// addresses it: the frame rendered at the applied scale.
+/// addresses it: the frame rendered at the applied scale. A virtual display
+/// answers in its own points and density.
 fn apple_layout_for(
     store: &FrameStore,
     state: &ClientUpdateState,
     current: u32,
+    virtual_display: (Option<(u16, u16)>, f64),
 ) -> io::Result<Vec<u8>> {
     let (_, frame) = store
         .latest()
         .ok_or_else(|| invalid_data("framebuffer is unavailable"))?;
-    let logical = (
+    let logical = virtual_display.0.unwrap_or((
         u16::try_from(frame.width).map_err(|_| invalid_data("desktop width exceeds RFB limits"))?,
         u16::try_from(frame.height)
             .map_err(|_| invalid_data("desktop height exceeds RFB limits"))?,
-    );
+    ));
     let framebuffer = encoding::scaled_size(&frame, state.scale)?;
-    apple_display_layout_update(logical, framebuffer, current, state.scale)
+    // The viewer scale applies to the virtual display's native size, not to
+    // the frame standing in for it.
+    apple_display_layout_update(
+        logical,
+        framebuffer,
+        current,
+        state.scale / virtual_display.1,
+        4,
+        current,
+        virtual_display.1,
+    )
 }
 
 /// The 16-byte RFB pixel format this server announces in ServerInit.
@@ -1335,11 +1483,17 @@ fn write_server_init(
 /// the RFB convention every other server follows. Swap the two bits so the
 /// rest of the pipeline sees standard RFB buttons; the wheel bits are
 /// untouched.
-/// The pointer arrives in the framebuffer's own pixels even where
-/// `SetServerScaling` shrinks the picture: only the picture is rendered at the
-/// factor, never the coordinates.
-fn to_frame_position(x: u16, y: u16, _scale: f64) -> (u16, u16) {
-    (x, y)
+/// Pointer coordinates arrive in the display's own pixels — the virtual
+/// display's when one was announced — even where `SetServerScaling` shrinks
+/// the picture: only the picture is rendered at the factor, never the
+/// coordinates. The frame stands in for the virtual display, so the
+/// coordinates map by the display ratio alone.
+fn to_frame_position(x: u16, y: u16, ratio: f64) -> (u16, u16) {
+    if ratio == 1.0 {
+        (x, y)
+    } else {
+        ((f64::from(x) / ratio) as u16, (f64::from(y) / ratio) as u16)
+    }
 }
 
 /// A client rectangle in the scaled framebuffer mapped back to the
@@ -4010,13 +4164,53 @@ mod tests {
         client_reader.read(&mut client, &mut burst_layout).unwrap();
 
         // The viewer's virtual display request: type, pad, u16 payload
-        // length, then a payload naming the display.
+        // length, then a payload naming the display and listing its modes.
+        // It is answered with the layout for the virtual display, rendered at
+        // the ratio between the requested pixels and the captured frame.
         let mut unknown = vec![0x1du8, 0x00, 0x01, 0x2c];
         let mut payload = vec![0u8; 0x012c];
         payload[10..10 + 19].copy_from_slice(b"Screen Sharing Test");
+        // The selected mode: flags, id, pixels, points, refresh rate.
+        payload[164..168].copy_from_slice(&128u32.to_be_bytes());
+        payload[168..172].copy_from_slice(&64u32.to_be_bytes());
+        payload[172..176].copy_from_slice(&64u32.to_be_bytes());
+        payload[176..180].copy_from_slice(&32u32.to_be_bytes());
         unknown.extend_from_slice(&payload);
         let mut wire = std::io::Cursor::new(Vec::new());
         client_writer.write(&mut wire, &unknown).unwrap();
+        client.write_all(&wire.into_inner()).unwrap();
+        let mut reply = vec![0u8; 94];
+        client_reader.read(&mut client, &mut reply).unwrap();
+        assert_eq!(
+            &reply[12..16],
+            &0x451u32.to_be_bytes(),
+            "the layout answers SetDisplayConfiguration"
+        );
+        assert_eq!(
+            &reply[28..32],
+            &2u32.to_be_bytes(),
+            "the virtual display's screen id"
+        );
+        assert_eq!(
+            &reply[24..28],
+            &[0, 128, 0, 64],
+            "the framebuffer is the requested mode's pixels"
+        );
+        // The media probes follow the layout, one record each, echoing the
+        // selected mode record.
+        for encoding in [0x453u32, 0x455, 0x456] {
+            let mut probe = vec![0u8; 50];
+            client_reader.read(&mut client, &mut probe).unwrap();
+            assert_eq!(&probe[..4], &[0, 0, 0, 1], "one rectangle");
+            assert_eq!(&probe[12..16], &encoding.to_be_bytes(), "probe encoding");
+        }
+
+        // The viewer selects the virtual display we announced; it must be
+        // accepted rather than closing the session.
+        let mut wire = std::io::Cursor::new(Vec::new());
+        client_writer
+            .write(&mut wire, &[0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02])
+            .unwrap();
         client.write_all(&wire.into_inner()).unwrap();
 
         // A genuinely unknown message type of the kind the media
@@ -4027,6 +4221,19 @@ mod tests {
             .unwrap();
         client.write_all(&wire.into_inner()).unwrap();
 
+        // The client accepts DesktopSize: the virtual display resizes the
+        // framebuffer it addresses.
+        let mut wire = std::io::Cursor::new(Vec::new());
+        client_writer
+            .write(
+                &mut wire,
+                &[
+                    0x02, 0x00, 0x00, 0x02, 0xff, 0xff, 0xff, 0x21, 0x00, 0x00, 0x00, 0x00,
+                ],
+            )
+            .unwrap();
+        client.write_all(&wire.into_inner()).unwrap();
+
         // A known message afterwards is answered, which proves the session
         // stayed in sync with the record framing instead of closing.
         let mut scale = vec![0x08u8, 0x00];
@@ -4034,6 +4241,10 @@ mod tests {
         let mut wire = std::io::Cursor::new(Vec::new());
         client_writer.write(&mut wire, &scale).unwrap();
         client.write_all(&wire.into_inner()).unwrap();
+        // The virtual display resizes the addressed framebuffer first.
+        let mut resize = [0u8; 16];
+        client_reader.read(&mut client, &mut resize).unwrap();
+        assert_eq!(&resize[12..16], &[0xff, 0xff, 0xff, 0x21], "DesktopSize");
         let mut reply = vec![0u8; 94];
         client_reader.read(&mut client, &mut reply).unwrap();
         assert_eq!(

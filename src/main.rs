@@ -98,51 +98,69 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Run(config) => match configure_process(&config) {
-            Ok(ProcessSetup::DaemonParent(pid)) => {
-                rvncserver::log_info!("rvncserver: daemon started with pid {pid}");
-                ExitCode::SUCCESS
-            }
-            Ok(ProcessSetup::Run {
-                guard: _pid_file_guard,
-                startup,
-            }) => {
-                let notify_started = || {
-                    if let Some(report) = startup.as_ref() {
-                        report.started();
-                    }
+        Command::Run(config) => {
+            if let Some(address) = config.apple_discover.clone() {
+                let Some(password) = config.password_file.clone() else {
+                    eprintln!("rvncserver: --apple-discover requires --password-file");
+                    return ExitCode::FAILURE;
                 };
-                // One runtime worker per physical core: the runtime only
-                // plumbs portal, capture and input events, and hyperthreading
-                // siblings stay free for the encoder.
-                match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(rvncserver::physical_cpus())
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => match runtime.block_on(run_server(*config, &notify_started)) {
-                        Ok(()) => ExitCode::SUCCESS,
-                        Err(error) => {
-                            if let Some(report) = startup.as_ref() {
-                                report.failed(&error.to_string());
-                            }
-                            report_error(error)
-                        }
-                    },
+                return match rvncserver::rfb::apple_discover::discover(&address, &password) {
+                    Ok(()) => ExitCode::SUCCESS,
                     Err(error) => {
-                        if let Some(report) = startup.as_ref() {
-                            report.failed(&format!("failed to initialize runtime: {error}"));
-                        }
-                        rvncserver::log_error!("rvncserver: failed to initialize runtime: {error}");
+                        eprintln!("rvncserver: apple discovery failed: {error}");
                         ExitCode::FAILURE
                     }
+                };
+            }
+            match configure_process(&config) {
+                Ok(ProcessSetup::DaemonParent(pid)) => {
+                    rvncserver::log_info!("rvncserver: daemon started with pid {pid}");
+                    ExitCode::SUCCESS
+                }
+                Ok(ProcessSetup::Run {
+                    guard: _pid_file_guard,
+                    startup,
+                }) => {
+                    let notify_started = || {
+                        if let Some(report) = startup.as_ref() {
+                            report.started();
+                        }
+                    };
+                    // One runtime worker per physical core: the runtime only
+                    // plumbs portal, capture and input events, and hyperthreading
+                    // siblings stay free for the encoder.
+                    match tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(rvncserver::physical_cpus())
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => match runtime.block_on(run_server(*config, &notify_started))
+                        {
+                            Ok(()) => ExitCode::SUCCESS,
+                            Err(error) => {
+                                if let Some(report) = startup.as_ref() {
+                                    report.failed(&error.to_string());
+                                }
+                                report_error(error)
+                            }
+                        },
+                        Err(error) => {
+                            if let Some(report) = startup.as_ref() {
+                                report.failed(&format!("failed to initialize runtime: {error}"));
+                            }
+                            rvncserver::log_error!(
+                                "rvncserver: failed to initialize runtime: {error}"
+                            );
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                Err(error) => {
+                    rvncserver::log_error!("rvncserver: {error}");
+                    ExitCode::FAILURE
                 }
             }
-            Err(error) => {
-                rvncserver::log_error!("rvncserver: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        }
     }
 }
 
