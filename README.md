@@ -140,13 +140,16 @@ size.
 For protocol work on Apple's High Performance media session there is an
 experimental `--enable-apple-media` flag (or `"enable_apple_media"` in JSON).
 It mirrors a macOS server's ServerInit advertisement — flag bit `0x40` and the
-wide client-message bitmap — so the viewer attempts its media negotiation, and
-it traces Apple client message types this server does not implement instead of
+wide client-message bitmap — so the viewer attempts its media negotiation. The
+virtual display request (`SetDisplayConfiguration`, 0x1d) is read and logged
+but not acted upon: the session keeps streaming the captured framebuffer in
+its place. Message types this server does not implement are traced instead of
 closing the session: clients write one message per encrypted record, so the
 rest of the record is the rest of the message, and it is logged as a bounded
 hex dump at `debug` level. The trace can contain whatever the client put in
 the message. Known input and clipboard messages are never dumped. A message
-larger than one record can still desynchronize the session.
+larger than one record, or an unknown message before the record layer starts,
+can still desynchronize or close the session.
 
 By default, settings are loaded from `$XDG_CONFIG_HOME/rvncserver/config.json`
 or `~/.config/rvncserver/config.json`. Pass `--config <PATH>` to select another

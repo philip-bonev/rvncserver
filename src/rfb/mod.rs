@@ -1051,13 +1051,18 @@ fn handle_client(
                         // macOS follows the rekey with a metadata burst, and the
                         // viewer waits for the display layout before it continues
                         // its setup. Send it as the first record-layer message,
-                        // before any pixels.
+                        // before any pixels. With the media advertisement the
+                        // eager repaint is held back: the viewer's setup burst
+                        // must be read first, and pushing megabytes of pixels
+                        // here leaves its messages sitting unread.
                         let (width, height) = update_state.session_size;
                         let layout = apple_layout_for(store, &update_state, apple_current_display)?;
                         write_all_interruptible(&mut stream, &layout, shutdown)?;
                         crate::log_debug!("rfb: sent Apple display layout {width}x{height}");
                         update_state.repaint_owed = true;
-                        queue_full_refresh(&mut update_state);
+                        if !config.enable_apple_media {
+                            queue_full_refresh(&mut update_state);
+                        }
                     }
                     _ => {
                         return Err(invalid_data(format!(
@@ -1069,16 +1074,50 @@ fn handle_client(
             APPLE_MSG_SET_ENCRYPTION => {
                 return Err(invalid_data("Apple SetEncryption used outside Apple DH"));
             }
-            other => {
-                // With the experimental Apple media advertisement the viewer
-                // may send message types this server does not implement — the
-                // High Performance media negotiation among them. Clients
-                // write one message per record, so the rest of the record is
-                // the rest of the message: trace it and keep the session,
-                // which is how the negotiation is observed in the clear.
-                if config.enable_apple_media && apple_record_enabled {
-                    drop(message);
-                    let remainder = stream.take_apple_record_remainder().unwrap_or_default();
+            APPLE_MSG_SET_DISPLAY_CONFIG if apple_key.is_some() => {
+                // type, pad byte, u16 payload length, payload: the viewer's
+                // virtual display request (it names the display "Screen
+                // Sharing Virtual Display") with its mode list. The display
+                // itself is not created — the session streams the captured
+                // framebuffer in its place — but the request is read in full
+                // so the message framing stays intact.
+                let mut header = [0u8; 3];
+                read_exact_interruptible(&mut message, &mut header, shutdown)?;
+                if header[0] != 0 {
+                    return Err(invalid_data(
+                        "invalid Apple SetDisplayConfiguration padding",
+                    ));
+                }
+                let length = usize::from(u16::from_be_bytes([header[1], header[2]]));
+                if length > 4096 {
+                    return Err(invalid_data(format!(
+                        "Apple SetDisplayConfiguration payload {length} exceeds the limit"
+                    )));
+                }
+                let mut payload = vec![0u8; length];
+                read_exact_interruptible(&mut message, &mut payload, shutdown)?;
+                let name = payload
+                    .get(10..138)
+                    .map(|field| field.split(|byte| *byte == 0).next().unwrap_or_default())
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .unwrap_or("");
+                crate::log_debug!(
+                    "rfb: Apple SetDisplayConfiguration {length} bytes, display {name:?}: {}",
+                    hex_head(&payload, 96)
+                );
+            }
+            // With the experimental Apple media advertisement the viewer
+            // may send message types this server does not implement — the
+            // High Performance media negotiation among them. Clients
+            // write one message per record, so the rest of the record is
+            // the rest of the message: trace it and keep the session,
+            // which is how the negotiation is observed in the clear.
+            other if config.enable_apple_media && apple_record_enabled => {
+                drop(message);
+                // Only inside the record layer is the message boundary
+                // known; a plaintext message of unknown length cannot be
+                // skipped without losing the framing.
+                if let Some(remainder) = stream.take_apple_record_remainder() {
                     crate::log_debug!(
                         "rfb: traced unknown Apple client message type {other:#04x} ({} bytes): {}",
                         remainder.len(),
@@ -1086,6 +1125,11 @@ fn handle_client(
                     );
                     continue;
                 }
+                return Err(invalid_data(format!(
+                    "unsupported client message type {other}"
+                )));
+            }
+            other => {
                 return Err(invalid_data(format!(
                     "unsupported client message type {other}"
                 )));
@@ -1119,6 +1163,9 @@ const APPLE_MSG_SET_DISPLAY: u8 = 0x0d;
 
 /// Apple RFB 3.889 client message: observe or control the session.
 const APPLE_MSG_SET_MODE: u8 = 0x0a;
+
+/// Apple RFB 3.889 client message: the viewer's virtual display request.
+const APPLE_MSG_SET_DISPLAY_CONFIG: u8 = 0x1d;
 
 /// Apple RFB 3.889 client message: the viewer's identity and capabilities.
 const APPLE_MSG_VIEWER_INFO: u8 = 0x21;
@@ -1568,6 +1615,22 @@ fn handle_set_encodings(
 
     let mut encodings = vec![0u8; count as usize * 4];
     read_exact_interruptible(stream, &mut encodings, shutdown)?;
+
+    // The list is bounded by MAX_ENCODINGS and carries no secrets: it is the
+    // one place the viewer says which Apple extensions (media encodings
+    // included) it wants to use.
+    crate::log_debug!(
+        "rfb: client encodings: {}{}",
+        encodings
+            .chunks_exact(4)
+            .take(64)
+            .map(|encoding| {
+                i32::from_be_bytes([encoding[0], encoding[1], encoding[2], encoding[3]]).to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        if count > 64 { ", ..." } else { "" }
+    );
 
     // Apple's viewer asks for the display metadata with DisplayInfo (0x44d)
     // and AppleDisplayLayout (0x451); listing either earns a layout report.
@@ -3940,18 +4003,28 @@ mod tests {
         client_reader.enable_read().unwrap();
         client.write_all(&[0x12, 0, 0, 2, 0, 1, 0, 0]).unwrap();
 
-        // The metadata burst: the layout, then the full frame at 1:1.
+        // The metadata burst opens with the layout; the eager repaint is
+        // held back in media mode so the viewer's own messages are read
+        // before any pixels are pushed.
         let mut burst_layout = vec![0u8; 94];
         client_reader.read(&mut client, &mut burst_layout).unwrap();
-        let mut burst_frame = vec![0u8; 4 + 12 + 64 * 32 * 4];
-        client_reader.read(&mut client, &mut burst_frame).unwrap();
 
-        // An unknown message type of the kind the media negotiation uses:
-        // SetDisplayConfiguration (0x1d) with a made-up body.
-        let mut unknown = vec![0x1du8, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01];
-        unknown.extend_from_slice(&[0xa5; 23]);
+        // The viewer's virtual display request: type, pad, u16 payload
+        // length, then a payload naming the display.
+        let mut unknown = vec![0x1du8, 0x00, 0x01, 0x2c];
+        let mut payload = vec![0u8; 0x012c];
+        payload[10..10 + 19].copy_from_slice(b"Screen Sharing Test");
+        unknown.extend_from_slice(&payload);
         let mut wire = std::io::Cursor::new(Vec::new());
         client_writer.write(&mut wire, &unknown).unwrap();
+        client.write_all(&wire.into_inner()).unwrap();
+
+        // A genuinely unknown message type of the kind the media
+        // negotiation uses, traced and skipped in its own record.
+        let mut wire = std::io::Cursor::new(Vec::new());
+        client_writer
+            .write(&mut wire, &[0x24, 0xa5, 0xa5, 0xa5, 0xa5])
+            .unwrap();
         client.write_all(&wire.into_inner()).unwrap();
 
         // A known message afterwards is answered, which proves the session
