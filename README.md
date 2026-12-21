@@ -13,6 +13,9 @@ separate desktop session, or a graphical interface.
 - PipeWire
 - The PipeWire development files needed to build `lamco-pipewire`
   (for example `libpipewire-0.3-dev` on Debian/Ubuntu)
+- The FFmpeg development files used for the High Performance media streams
+  (`libavcodec-dev`, `libavutil-dev`, `libswscale-dev` on Debian/Ubuntu; the
+  H.264 encoder needs a libavcodec built with libx264)
 
 ## Build
 

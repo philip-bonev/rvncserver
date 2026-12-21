@@ -32,6 +32,7 @@ pub mod error;
 pub mod framebuffer;
 pub mod input;
 pub mod logging;
+pub mod media;
 pub mod rfb;
 pub mod server;
 
