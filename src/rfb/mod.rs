@@ -309,9 +309,9 @@ impl<S: Write> Write for DeadlineStream<'_, S> {
 #[allow(clippy::too_many_arguments)]
 fn handle_client(
     stream: TcpStream,
-    store: &FrameStore,
+    store: &Arc<FrameStore>,
     config: &RfbConfig,
-    shutdown: &AtomicBool,
+    shutdown: &Arc<AtomicBool>,
     input_tx: Option<&tokio::sync::mpsc::Sender<ClientEvent>>,
     remote_clipboard_tx: Option<&tokio::sync::mpsc::Sender<Vec<u8>>>,
     clipboard_rx: &mut tokio::sync::broadcast::Receiver<Vec<u8>>,
@@ -439,6 +439,9 @@ fn handle_client(
     let mut apple_virtual_ratio = 1.0f64;
     let mut apple_virtual_points: Option<(u16, u16)> = None;
     let mut apple_client_scale = 1.0f64;
+    // The media stream of a High Performance session, when one was started.
+    // Dropping the guard (on every exit path) stops its thread.
+    let mut media_stream: Option<crate::media_rtp::StreamGuard> = None;
     let mut held_input = if config.input_enabled {
         input_tx.map(|sender| ClientInputGuard::new(sender, shutdown))
     } else {
@@ -1135,9 +1138,16 @@ fn handle_client(
                     .latest()
                     .ok_or_else(|| invalid_data("framebuffer is unavailable"))?;
                 // The video canvas is what this server streams: the captured
-                // framebuffer as one tile, which the viewer scales to its
-                // window like the RFB picture.
-                let answer = media_negotiation::MediaAnswer::new(frame.width, frame.height, 1)?;
+                // framebuffer split into the tiles the negotiation announces.
+                // The answer carries the offer's own master keys — the viewer
+                // generated both directions — and the streams then start.
+                let tiles = media_negotiation::TILES_PER_FRAME;
+                let answer = media_negotiation::MediaAnswer::from_offer(
+                    &offer,
+                    frame.width,
+                    frame.height,
+                    tiles,
+                )?;
                 let message = answer.message(offer.session);
                 write_all_interruptible(&mut stream, &message, shutdown)?;
                 crate::log_debug!(
@@ -1148,6 +1158,38 @@ fn handle_client(
                     answer.audio_ssrc,
                     answer.video_ssrc
                 );
+                // A re-offer (after a resize) restarts the stream: drop the
+                // previous guard so its thread stops and the ports are free.
+                drop(media_stream.take());
+                match peer {
+                    Some(peer) => {
+                        match crate::media_rtp::start_video_stream(
+                            Arc::clone(store),
+                            offer.keys,
+                            answer.video_ssrc,
+                            frame.width,
+                            frame.height,
+                            tiles,
+                            crate::media_rtp::VIDEO_FPS,
+                            peer,
+                            Arc::clone(shutdown),
+                        ) {
+                            Ok(guard) => {
+                                media_stream = Some(guard);
+                            }
+                            Err(error) => {
+                                crate::log_warn!(
+                                    "rfb: the Apple media stream did not start: {error}"
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        crate::log_warn!(
+                            "rfb: the peer address is unknown; the Apple media stream did not start"
+                        );
+                    }
+                }
             }
             APPLE_MSG_SET_DISPLAY_CONFIG if apple_key.is_some() => {
                 // type, pad byte, u16 payload length, payload: the viewer's
@@ -1268,7 +1310,10 @@ fn handle_client(
                 // byte for byte from a macOS server's own High Performance
                 // session; the viewer answers with its media offer.
                 for update in [
-                    apple_media_streams_update(5900, 5901),
+                    apple_media_streams_update(
+                        crate::media_rtp::AUDIO_PORT,
+                        crate::media_rtp::VIDEO_PORT,
+                    ),
                     apple_stream_ids_update(&[0x1008fd00, 0x1008fd01, 0x1008fd02, 0x1008fd03]),
                     apple_keyboard_layout_update("com.apple.keylayout.ABC"),
                     apple_system_info_update("LinuxPC", "unknown", "unknown"),
@@ -3614,7 +3659,7 @@ mod tests {
                 stream,
                 &server_store,
                 &config,
-                &AtomicBool::new(false),
+                &Arc::new(AtomicBool::new(false)),
                 Some(&input_tx),
                 None,
                 &mut clipboard_rx,

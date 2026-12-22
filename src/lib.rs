@@ -33,6 +33,7 @@ pub mod framebuffer;
 pub mod input;
 pub mod logging;
 pub mod media;
+pub mod media_rtp;
 pub mod rfb;
 pub mod server;
 

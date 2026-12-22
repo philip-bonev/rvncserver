@@ -27,8 +27,7 @@ use std::io;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
-/// The length of one SRTP key and salt (AES-256 counter mode).
-pub const SRTP_KEY_LEN: usize = 46;
+use crate::media_rtp::{MediaKeys, SRTP_BLOB_LEN as SRTP_KEY_LEN};
 
 /// The video tiles the display is streamed as.
 pub const TILES_PER_FRAME: u32 = 4;
@@ -51,20 +50,10 @@ pub mod stream_flags {
     pub const NO_CURSOR: u32 = 4;
 }
 
-/// The four SRTP keys of a media negotiation, one per stream and direction.
-#[derive(Clone, Copy)]
-pub struct MediaKeys {
-    pub audio_receive: [u8; SRTP_KEY_LEN],
-    pub audio_send: [u8; SRTP_KEY_LEN],
-    pub video_receive: [u8; SRTP_KEY_LEN],
-    pub video_send: [u8; SRTP_KEY_LEN],
-}
-
 /// What the viewer's offer carries: its keys and the plists of its streams.
 pub struct MediaOffer {
-    /// The SRTP keys the viewer's streams are protected with; the streaming
-    /// phase uses them to protect the RTP packets.
-    #[allow(dead_code)]
+    /// The four SRTP master keys the viewer generated: `*_viewer` protects
+    /// the viewer's own streams, `*_server` the ones this server sends.
     pub keys: MediaKeys,
     pub flags: u32,
     pub audio_plist: Vec<u8>,
@@ -97,21 +86,21 @@ impl MediaOffer {
         let mut session = [0u8; 16];
         session.copy_from_slice(&body[19..35]);
         let mut keys = MediaKeys {
-            audio_receive: [0; SRTP_KEY_LEN],
-            audio_send: [0; SRTP_KEY_LEN],
-            video_receive: [0; SRTP_KEY_LEN],
-            video_send: [0; SRTP_KEY_LEN],
+            audio_viewer: [0; SRTP_KEY_LEN],
+            audio_server: [0; SRTP_KEY_LEN],
+            video_viewer: [0; SRTP_KEY_LEN],
+            video_server: [0; SRTP_KEY_LEN],
         };
-        keys.audio_receive
+        keys.audio_viewer
             .copy_from_slice(&body[35..35 + SRTP_KEY_LEN]);
-        keys.audio_send
+        keys.audio_server
             .copy_from_slice(&body[35 + SRTP_KEY_LEN..35 + 2 * SRTP_KEY_LEN]);
         let mut at = 35 + 2 * SRTP_KEY_LEN;
         let audio_plist = body[at..at + audio_len].to_vec();
         at += audio_len;
-        keys.video_receive
+        keys.video_viewer
             .copy_from_slice(&body[at..at + SRTP_KEY_LEN]);
-        keys.video_send
+        keys.video_server
             .copy_from_slice(&body[at + SRTP_KEY_LEN..at + 2 * SRTP_KEY_LEN]);
         at += 2 * SRTP_KEY_LEN;
         let video_plist = body[at..at + video_len].to_vec();
@@ -139,32 +128,20 @@ pub struct MediaAnswer {
 }
 
 impl MediaAnswer {
-    /// A fresh answer for a `width` x `height` canvas streamed as `tiles`
-    /// video streams: random keys and RTP source ids.
-    pub fn new(width: u32, height: u32, tiles: u32) -> io::Result<Self> {
+    /// The answer to the viewer's `offer`: a `width` x `height` canvas
+    /// streamed as `tiles` video streams. The master keys are the offer's
+    /// own — the viewer generates both directions and reads its answer back
+    /// by them — and the RTP source ids are drawn here.
+    pub fn from_offer(offer: &MediaOffer, width: u32, height: u32, tiles: u32) -> io::Result<Self> {
         use std::io::Read as _;
-        let mut random = [0u8; 4 * SRTP_KEY_LEN + 8];
+        let mut random = [0u8; 8];
         std::fs::File::open("/dev/urandom")
             .and_then(|mut source| source.read_exact(&mut random))
             .map_err(|error| io::Error::other(format!("no randomness: {error}")))?;
-        let mut keys = MediaKeys {
-            audio_receive: [0; SRTP_KEY_LEN],
-            audio_send: [0; SRTP_KEY_LEN],
-            video_receive: [0; SRTP_KEY_LEN],
-            video_send: [0; SRTP_KEY_LEN],
-        };
-        keys.audio_receive.copy_from_slice(&random[..SRTP_KEY_LEN]);
-        keys.audio_send
-            .copy_from_slice(&random[SRTP_KEY_LEN..2 * SRTP_KEY_LEN]);
-        keys.video_receive
-            .copy_from_slice(&random[2 * SRTP_KEY_LEN..3 * SRTP_KEY_LEN]);
-        keys.video_send
-            .copy_from_slice(&random[3 * SRTP_KEY_LEN..4 * SRTP_KEY_LEN]);
-        let tail = &random[4 * SRTP_KEY_LEN..];
         Ok(MediaAnswer {
-            keys,
-            audio_ssrc: u32::from_be_bytes(tail[0..4].try_into().unwrap_or([0; 4])),
-            video_ssrc: u32::from_be_bytes(tail[4..8].try_into().unwrap_or([0; 4])),
+            keys: offer.keys,
+            audio_ssrc: u32::from_be_bytes([random[0], random[1], random[2], random[3]]),
+            video_ssrc: u32::from_be_bytes([random[4], random[5], random[6], random[7]]),
             width,
             height,
             tiles,
@@ -187,14 +164,14 @@ impl MediaAnswer {
         message[10..12].copy_from_slice(&(audio.len() as u16).to_be_bytes());
         message[12..14].copy_from_slice(&(video.len() as u16).to_be_bytes());
         message[20..36].copy_from_slice(&session);
-        message[36..36 + SRTP_KEY_LEN].copy_from_slice(&self.keys.audio_receive);
-        message[36 + SRTP_KEY_LEN..36 + 2 * SRTP_KEY_LEN].copy_from_slice(&self.keys.audio_send);
+        message[36..36 + SRTP_KEY_LEN].copy_from_slice(&self.keys.audio_viewer);
+        message[36 + SRTP_KEY_LEN..36 + 2 * SRTP_KEY_LEN].copy_from_slice(&self.keys.audio_server);
         let mut at = 36 + 2 * SRTP_KEY_LEN;
         message[at..at + audio.len()].copy_from_slice(&audio);
         at += audio.len();
-        message[at..at + SRTP_KEY_LEN].copy_from_slice(&self.keys.video_receive);
+        message[at..at + SRTP_KEY_LEN].copy_from_slice(&self.keys.video_viewer);
         at += SRTP_KEY_LEN;
-        message[at..at + SRTP_KEY_LEN].copy_from_slice(&self.keys.video_send);
+        message[at..at + SRTP_KEY_LEN].copy_from_slice(&self.keys.video_server);
         at += SRTP_KEY_LEN;
         message[at..at + video.len()].copy_from_slice(&video);
         message
@@ -522,10 +499,10 @@ mod tests {
     #[test]
     fn answer_message_layout() {
         let keys = MediaKeys {
-            audio_receive: [1; SRTP_KEY_LEN],
-            audio_send: [2; SRTP_KEY_LEN],
-            video_receive: [3; SRTP_KEY_LEN],
-            video_send: [4; SRTP_KEY_LEN],
+            audio_viewer: [1; SRTP_KEY_LEN],
+            audio_server: [2; SRTP_KEY_LEN],
+            video_viewer: [3; SRTP_KEY_LEN],
+            video_server: [4; SRTP_KEY_LEN],
         };
         let answer = MediaAnswer {
             keys,
@@ -568,10 +545,10 @@ mod tests {
     #[test]
     fn offer_parse_round_trips_the_message_layout() {
         let keys = MediaKeys {
-            audio_receive: [9; SRTP_KEY_LEN],
-            audio_send: [8; SRTP_KEY_LEN],
-            video_receive: [7; SRTP_KEY_LEN],
-            video_send: [6; SRTP_KEY_LEN],
+            audio_viewer: [9; SRTP_KEY_LEN],
+            audio_server: [8; SRTP_KEY_LEN],
+            video_viewer: [7; SRTP_KEY_LEN],
+            video_server: [6; SRTP_KEY_LEN],
         };
         let answer = MediaAnswer {
             keys,
@@ -592,10 +569,10 @@ mod tests {
         );
         assert_eq!(offer.flags, 5);
         assert_eq!(offer.session, [5; 16]);
-        assert_eq!(offer.keys.audio_receive, [9; SRTP_KEY_LEN]);
-        assert_eq!(offer.keys.audio_send, [8; SRTP_KEY_LEN]);
-        assert_eq!(offer.keys.video_receive, [7; SRTP_KEY_LEN]);
-        assert_eq!(offer.keys.video_send, [6; SRTP_KEY_LEN]);
+        assert_eq!(offer.keys.audio_viewer, [9; SRTP_KEY_LEN]);
+        assert_eq!(offer.keys.audio_server, [8; SRTP_KEY_LEN]);
+        assert_eq!(offer.keys.video_viewer, [7; SRTP_KEY_LEN]);
+        assert_eq!(offer.keys.video_server, [6; SRTP_KEY_LEN]);
         assert!(offer.audio_plist.starts_with(b"bplist00"));
         assert!(offer.video_plist.starts_with(b"bplist00"));
     }

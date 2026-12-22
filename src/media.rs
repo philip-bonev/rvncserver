@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! H.264 encoding of the captured framebuffer through the system FFmpeg
+//! Video encoding of the captured framebuffer through the system FFmpeg
 //! libraries, for the High Performance media streams.
 //!
 //! This is the one place where the project talks to libavcodec: the captured
-//! BGRA pixels go in and Annex-B H.264 NAL units come out. The encoder is
-//! configured once per media stream; a key frame can be requested at any
-//! time, which re-opens the encoder so that the next frame is an IDR.
+//! BGRA pixels go in and Annex-B NAL units come out — HEVC for the Apple
+//! media stream the viewer negotiates, H.264 for the same stream negotiated
+//! as AVC. The encoder is configured once per media stream; a key frame can
+//! be requested at any time, which re-opens the encoder so that the next
+//! frame is an IRAP.
 
 use std::io;
 use std::sync::Once;
@@ -42,8 +44,18 @@ fn init_ffmpeg() {
     });
 }
 
-/// One H.264 encoder: BGRA frames in, Annex-B NAL units out.
-pub struct H264Encoder {
+/// The video codec a stream is negotiated as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    /// H.264 / AVC (the viewer's payload type 100).
+    H264,
+    /// HEVC / H.265 (the viewer's payload type 123).
+    Hevc,
+}
+
+/// One video encoder: BGRA frames in, Annex-B NAL units out.
+pub struct VideoEncoder {
+    codec: Codec,
     width: u32,
     height: u32,
     frame_rate: i32,
@@ -56,20 +68,27 @@ pub struct H264Encoder {
     config_done: bool,
 }
 
-impl H264Encoder {
+impl VideoEncoder {
     /// Open an encoder for `width` x `height` at `fps` frames per second.
     ///
-    /// A black key frame is encoded at once: it produces the SPS/PPS the
-    /// media negotiation carries and leaves the stream ready to start from an
-    /// IDR.
-    pub fn new(width: u32, height: u32, fps: u32, bit_rate: usize) -> io::Result<Self> {
+    /// A black key frame is encoded at once: it produces the parameter sets
+    /// the media negotiation calls the codec configuration and leaves the
+    /// stream ready to start from an IRAP.
+    pub fn new(
+        codec: Codec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bit_rate: usize,
+    ) -> io::Result<Self> {
         init_ffmpeg();
         let mut encoder = Self {
+            codec,
             width,
             height,
             frame_rate: fps as i32,
             bit_rate,
-            encoder: open_encoder(width, height, fps, bit_rate)?,
+            encoder: open_encoder(codec, width, height, fps, bit_rate)?,
             scaler: Scaler::get(
                 Pixel::BGRA,
                 width,
@@ -93,24 +112,39 @@ impl H264Encoder {
         Ok(encoder)
     }
 
-    /// The SPS/PPS pair describing the stream, in Annex-B form: what the
-    /// media negotiation calls the codec configuration.
+    /// The parameter set units describing the stream, in Annex-B form: what
+    /// the media negotiation calls the codec configuration (SPS/PPS for
+    /// H.264, VPS/SPS/PPS for HEVC).
     pub fn codec_config(&self) -> &[u8] {
         &self.config
     }
 
-    /// Encode one BGRA frame and return the NAL units it produced. With
-    /// `key_frame` the frame is an IDR, which also carries fresh SPS/PPS.
+    /// Encode one tightly packed BGRA frame and return the NAL units it
+    /// produced. With `key_frame` the frame is an IRAP, which also carries
+    /// fresh parameter sets.
     pub fn encode(&mut self, bgra: &[u8], key_frame: bool) -> io::Result<Vec<Vec<u8>>> {
-        if bgra.len() < self.width as usize * self.height as usize * 4 {
+        self.encode_strided(bgra, self.width as usize * 4, key_frame)
+    }
+
+    /// Encode one BGRA frame whose rows are `stride` bytes apart, so a tile
+    /// of a larger frame can be passed without copying it out first.
+    pub fn encode_strided(
+        &mut self,
+        bgra: &[u8],
+        stride: usize,
+        key_frame: bool,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        let row_bytes = self.width as usize * 4;
+        if stride < row_bytes || bgra.len() < stride * (self.height as usize - 1) + row_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the frame is smaller than the encoder's dimensions",
             ));
         }
         if key_frame {
-            // Re-opening the encoder is the portable way to force an IDR.
+            // Re-opening the encoder is the portable way to force an IRAP.
             self.encoder = open_encoder(
+                self.codec,
                 self.width,
                 self.height,
                 self.frame_rate as u32,
@@ -122,12 +156,11 @@ impl H264Encoder {
         // plane stride the library allocates.
         let mut source = Frame::new(Pixel::BGRA, self.width, self.height);
         for row in 0..self.height as usize {
-            let start = row * self.width as usize * 4;
-            let end = start + self.width as usize * 4;
-            let stride = source.stride(0);
-            let row_start = row * stride;
-            source.data_mut(0)[row_start..row_start + self.width as usize * 4]
-                .copy_from_slice(&bgra[start..end]);
+            let start = row * stride;
+            let source_stride = source.stride(0);
+            let row_start = row * source_stride;
+            source.data_mut(0)[row_start..row_start + row_bytes]
+                .copy_from_slice(&bgra[start..start + row_bytes]);
         }
         self.scaler
             .run(&source, &mut self.frame)
@@ -145,7 +178,7 @@ impl H264Encoder {
                 Ok(()) => {
                     if let Some(data) = packet.data() {
                         for unit in split_annex_b(data) {
-                            if matches!(nal_type(&unit), Some(7) | Some(8)) && !self.config_done {
+                            if is_param_set(self.codec, &unit) && !self.config_done {
                                 self.config.extend_from_slice(&unit);
                             }
                             nal_units.push(unit);
@@ -163,19 +196,24 @@ impl H264Encoder {
     }
 }
 
-/// Open the libx264 encoder with the low-latency settings a live desktop
-/// stream needs.
+/// Open the libx264 or libx265 encoder with the low-latency settings a live
+/// desktop stream needs.
 fn open_encoder(
+    codec: Codec,
     width: u32,
     height: u32,
     fps: u32,
     bit_rate: usize,
 ) -> io::Result<ffmpeg::encoder::Video> {
-    let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::H264)
-        .ok_or_else(|| io::Error::other("the system FFmpeg has no H.264 encoder"))?;
+    let name = match codec {
+        Codec::H264 => "libx264",
+        Codec::Hevc => "libx265",
+    };
+    let codec_handle = ffmpeg::encoder::find_by_name(name)
+        .ok_or_else(|| io::Error::other(format!("the system FFmpeg has no {name} encoder")))?;
     let context = ffmpeg::codec::Context::new();
     let mut builder: VideoEncoderBuilder = context.encoder().video().map_err(|error| {
-        io::Error::other(format!("could not open an H.264 video encoder: {error}"))
+        io::Error::other(format!("could not open a {name} video encoder: {error}"))
     })?;
     builder.set_width(width);
     builder.set_height(height);
@@ -188,7 +226,8 @@ fn open_encoder(
     // and friends) trip x264's "broken ffmpeg default settings" guard, which
     // exists to catch exactly an unconfigured context. Set the rate-control
     // fields explicitly; this is the one place the AVCodecContext layout is
-    // touched, and only through the accessor the crate exposes.
+    // touched, and only through the accessor the crate exposes. x265 does not
+    // have the guard and ignores the fields.
     unsafe {
         let context = builder.as_mut_ptr();
         (*context).qmin = 1;
@@ -202,13 +241,13 @@ fn open_encoder(
     options.set("preset", "ultrafast");
     options.set("tune", "zerolatency");
     builder
-        .open_as_with(codec, options)
-        .map_err(|error| io::Error::other(format!("the H.264 encoder would not open: {error}")))
+        .open_as_with(codec_handle, options)
+        .map_err(|error| io::Error::other(format!("the {name} encoder would not open: {error}")))
 }
 
 /// The NAL unit type of an Annex-B unit, if this is one. The unit carries
 /// its start code.
-fn nal_type(unit: &[u8]) -> Option<u8> {
+fn nal_type(codec: Codec, unit: &[u8]) -> Option<u8> {
     let start = if unit.len() > 4 && unit[..4] == [0, 0, 0, 1] {
         4
     } else if unit.len() > 3 && unit[..3] == [0, 0, 1] {
@@ -216,7 +255,41 @@ fn nal_type(unit: &[u8]) -> Option<u8> {
     } else {
         0
     };
-    unit.get(start).map(|byte| byte & 0x1f)
+    let byte = *unit.get(start)?;
+    Some(match codec {
+        Codec::H264 => byte & 0x1f,
+        Codec::Hevc => (byte >> 1) & 0x3f,
+    })
+}
+
+/// Whether a unit carries the stream's parameter sets: SPS/PPS for H.264,
+/// VPS/SPS/PPS for HEVC.
+fn is_param_set(codec: Codec, unit: &[u8]) -> bool {
+    matches!(
+        (codec, nal_type(codec, unit)),
+        (Codec::H264, Some(7) | Some(8)) | (Codec::Hevc, Some(32) | Some(33) | Some(34))
+    )
+}
+
+/// Whether a unit is an IRAP (an IDR or similar): a fresh decoding point.
+pub fn is_key_unit(codec: Codec, unit: &[u8]) -> bool {
+    match (codec, nal_type(codec, unit)) {
+        (Codec::H264, Some(5)) => true,
+        (Codec::Hevc, Some(16..=21)) => true,
+        _ => false,
+    }
+}
+
+/// Split one Annex-B unit off its start code: what the RTP packetizer
+/// carries is the unit itself.
+pub fn strip_start_code(unit: &[u8]) -> &[u8] {
+    if unit.len() > 4 && unit[..4] == [0, 0, 0, 1] {
+        &unit[4..]
+    } else if unit.len() > 3 && unit[..3] == [0, 0, 1] {
+        &unit[3..]
+    } else {
+        unit
+    }
 }
 
 /// Split an encoded packet into Annex-B NAL units, each carrying its start
@@ -274,17 +347,20 @@ fn split_annex_b(data: &[u8]) -> Vec<Vec<u8>> {
 mod tests {
     use super::*;
 
-    /// The encoder produces a key frame with SPS and PPS, and the codec
-    /// configuration the media negotiation carries is those units.
+    /// The encoder produces a key frame with its parameter sets, and the
+    /// codec configuration the media negotiation carries is those units.
     #[test]
     fn h264_encoder_produces_a_keyframe_with_codec_config() {
-        let mut encoder = H264Encoder::new(64, 48, 30, 1_000_000).unwrap();
+        let mut encoder = VideoEncoder::new(Codec::H264, 64, 48, 30, 1_000_000).unwrap();
         let config = encoder.codec_config().to_vec();
         assert!(!config.is_empty(), "the codec configuration is known");
 
         let frame = vec![77u8; 64 * 48 * 4];
         let units = encoder.encode(&frame, true).unwrap();
-        let types: Vec<u8> = units.iter().filter_map(|unit| nal_type(unit)).collect();
+        let types: Vec<u8> = units
+            .iter()
+            .filter_map(|unit| nal_type(Codec::H264, unit))
+            .collect();
         assert!(
             types.contains(&5) || types.contains(&1),
             "the key frame has a slice: {types:?}"
@@ -292,7 +368,7 @@ mod tests {
         // The configuration is Annex-B SPS/PPS.
         let config_types: Vec<u8> = split_annex_b(&config)
             .iter()
-            .filter_map(|unit| nal_type(unit))
+            .filter_map(|unit| nal_type(Codec::H264, unit))
             .collect();
         assert_eq!(
             config_types,
@@ -301,20 +377,56 @@ mod tests {
         );
     }
 
+    /// The HEVC encoder carries VPS/SPS/PPS and starts from an IRAP.
+    #[test]
+    fn hevc_encoder_produces_a_keyframe_with_codec_config() {
+        let mut encoder = VideoEncoder::new(Codec::Hevc, 64, 48, 30, 1_000_000).unwrap();
+        let config = encoder.codec_config().to_vec();
+        let config_types: Vec<u8> = split_annex_b(&config)
+            .iter()
+            .filter_map(|unit| nal_type(Codec::Hevc, unit))
+            .collect();
+        assert!(
+            config_types.contains(&32) && config_types.contains(&33) && config_types.contains(&34),
+            "the configuration is VPS/SPS/PPS: {config_types:?}"
+        );
+
+        let frame = vec![77u8; 64 * 48 * 4];
+        let units = encoder.encode(&frame, true).unwrap();
+        assert!(
+            units
+                .iter()
+                .any(|unit| is_key_unit(Codec::Hevc, unit) && !is_param_set(Codec::Hevc, unit)),
+            "the key frame has an IRAP slice"
+        );
+    }
+
     /// Subsequent frames encode without repeating the codec configuration.
     #[test]
     fn h264_encoder_encodes_following_frames() {
-        let mut encoder = H264Encoder::new(64, 48, 30, 1_000_000).unwrap();
+        let mut encoder = VideoEncoder::new(Codec::H264, 64, 48, 30, 1_000_000).unwrap();
         let frame = vec![77u8; 64 * 48 * 4];
         let _ = encoder.encode(&frame, true).unwrap();
         let units = encoder.encode(&frame, false).unwrap();
         assert!(!units.is_empty(), "the frame produced data");
         for unit in &units {
             assert!(
-                !matches!(nal_type(unit), Some(7) | Some(8)),
+                !is_param_set(Codec::H264, unit),
                 "the configuration is not repeated in a delta frame"
             );
         }
+    }
+
+    /// A strided frame encodes a tile of a larger frame in place.
+    #[test]
+    fn strided_encoding_reads_the_tile_rows() {
+        let mut encoder = VideoEncoder::new(Codec::Hevc, 64, 16, 30, 1_000_000).unwrap();
+        // One 64x48 BGRA frame; the tile is the middle 64x16 strip.
+        let frame = vec![77u8; 64 * 48 * 4];
+        let stride = 64 * 4;
+        let tile = &frame[stride * 16..stride * 32];
+        let units = encoder.encode_strided(tile, stride, true).unwrap();
+        assert!(!units.is_empty(), "the tile produced data");
     }
 
     /// Both Annex-B and length-prefixed packets split into units.
@@ -323,14 +435,14 @@ mod tests {
         let annex_b = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3];
         let units = split_annex_b(&annex_b);
         assert_eq!(units.len(), 2);
-        assert_eq!(nal_type(&units[0]), Some(7));
-        assert_eq!(nal_type(&units[1]), Some(8));
+        assert_eq!(nal_type(Codec::H264, &units[0]), Some(7));
+        assert_eq!(nal_type(Codec::H264, &units[1]), Some(8));
 
         // Lengths large enough not to resemble a start code themselves.
         let avcc = [0, 0, 0, 2, 0x67, 9, 0, 0, 0, 3, 0x68, 4, 5];
         let units = split_annex_b(&avcc);
         assert_eq!(units.len(), 2);
-        assert_eq!(nal_type(&units[0]), Some(7));
-        assert_eq!(nal_type(&units[1]), Some(8));
+        assert_eq!(nal_type(Codec::H264, &units[0]), Some(7));
+        assert_eq!(nal_type(Codec::H264, &units[1]), Some(8));
     }
 }
