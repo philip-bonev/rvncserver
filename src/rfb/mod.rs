@@ -31,6 +31,7 @@ mod damage;
 mod encoding;
 mod hextile;
 mod listener;
+mod media_negotiation;
 mod pixel;
 mod security;
 mod tight;
@@ -963,7 +964,7 @@ fn handle_client(
                 // display's points; the pixel density is only for the media
                 // streams and the pointer coordinates.
                 apple_client_scale = scale;
-                update_state.scale = scale;
+                update_state.scale = scale * apple_virtual_ratio;
                 update_state.repaint_owed = true;
                 crate::log_info!("rfb: Apple SetServerScaling {scale}");
                 let (_, frame) = store
@@ -1103,6 +1104,51 @@ fn handle_client(
             APPLE_MSG_SET_ENCRYPTION => {
                 return Err(invalid_data("Apple SetEncryption used outside Apple DH"));
             }
+            APPLE_MSG_MEDIA_OFFER if apple_key.is_some() => {
+                // The media negotiation of a High Performance session: the
+                // viewer's SRTP keys and its two stream plists. The answer
+                // carries this server's keys and the canvas the video is
+                // rendered at; the RTP streams follow.
+                let mut head = [0u8; 3];
+                read_exact_interruptible(&mut message, &mut head, shutdown)?;
+                let size = usize::from(u16::from_be_bytes([head[1], head[2]]));
+                if size > 64 * 1024 {
+                    return Err(invalid_data(format!(
+                        "Apple media offer size {size} exceeds the limit"
+                    )));
+                }
+                let mut body = vec![0u8; size + 3];
+                body[..3].copy_from_slice(&head);
+                read_exact_interruptible(&mut message, &mut body[3..], shutdown)?;
+                drop(message);
+                let offer = media_negotiation::MediaOffer::parse(&body)?;
+                crate::log_debug!(
+                    "rfb: Apple media offer: flags {:#x}, audio plist {} B, video plist {} B",
+                    offer.flags,
+                    offer.audio_plist.len(),
+                    offer.video_plist.len()
+                );
+                if !config.enable_apple_media {
+                    continue;
+                }
+                let (_, frame) = store
+                    .latest()
+                    .ok_or_else(|| invalid_data("framebuffer is unavailable"))?;
+                // The video canvas is what this server streams: the captured
+                // framebuffer as one tile, which the viewer scales to its
+                // window like the RFB picture.
+                let answer = media_negotiation::MediaAnswer::new(frame.width, frame.height, 1)?;
+                let message = answer.message(offer.session);
+                write_all_interruptible(&mut stream, &message, shutdown)?;
+                crate::log_debug!(
+                    "rfb: sent the Apple media answer for {}x{} ({} tiles, audio ssrc {:#x}, video ssrc {:#x})",
+                    frame.width,
+                    frame.height,
+                    answer.tiles,
+                    answer.audio_ssrc,
+                    answer.video_ssrc
+                );
+            }
             APPLE_MSG_SET_DISPLAY_CONFIG if apple_key.is_some() => {
                 // type, pad byte, u16 payload length, payload: the viewer's
                 // virtual display request (it names the display "Screen
@@ -1183,9 +1229,10 @@ fn handle_client(
                         apple_virtual_ratio = ratio_x;
                         apple_virtual_points = Some((pt_w as u16, pt_h as u16));
                         // The client's factor applies to the display's
-                        // points; the frame stands in for them, so the
-                        // rendered scale is the factor alone.
-                        update_state.scale = apple_client_scale;
+                        // pixels; the frame stands in for them at the
+                        // display ratio, so the rendered scale is the
+                        // factor times the ratio.
+                        update_state.scale = apple_client_scale * apple_virtual_ratio;
                         // The client addresses the display's points from
                         // here on; the size follows without a DesktopSize
                         // resize, which the layout report above announces.
@@ -1290,6 +1337,10 @@ const APPLE_MSG_SET_MODE: u8 = 0x0a;
 
 /// Apple RFB 3.889 client message: the viewer's virtual display request.
 const APPLE_MSG_SET_DISPLAY_CONFIG: u8 = 0x1d;
+
+/// Apple RFB 3.889 message: the media streams of a High Performance session
+/// (`0x1c`, the `avcMediaStreamNegotiator` offer or answer).
+const APPLE_MSG_MEDIA_OFFER: u8 = 0x1c;
 
 /// Apple RFB 3.889 client message: the viewer's identity and capabilities.
 const APPLE_MSG_VIEWER_INFO: u8 = 0x21;
@@ -4264,8 +4315,8 @@ mod tests {
         );
         assert_eq!(
             &reply[24..28],
-            &[0, 64, 0, 32],
-            "the client addresses the display's points; the density carries the pixels"
+            &[0, 128, 0, 64],
+            "the framebuffer is the virtual display's pixels"
         );
         // The media announcements follow the layout, one record each: the
         // RTP ports, the tile stream ids, the keyboard layout and the
