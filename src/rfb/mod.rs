@@ -438,6 +438,8 @@ fn handle_client(
     // display's own pixels and map by this ratio alone.
     let mut apple_virtual_ratio = 1.0f64;
     let mut apple_virtual_points: Option<(u16, u16)> = None;
+    // The virtual display's pixel size, the canvas the media stream covers.
+    let mut apple_virtual_pixels: Option<(u32, u32)> = None;
     let mut apple_client_scale = 1.0f64;
     // The media stream of a High Performance session, when one was started.
     // Dropping the guard (on every exit path) stops its thread.
@@ -486,6 +488,10 @@ fn handle_client(
             continue;
         };
         last_client_message = Instant::now();
+        // Every message is worth a line at debug level: the quiet ones (the
+        // Apple keepalives) are otherwise invisible, and a session that
+        // stops reading looks exactly like a client that went silent.
+        crate::log_debug!("rfb: client message type {message_type:#04x}");
         // Everything after the message-type byte must arrive within
         // MESSAGE_READ_TIMEOUT, however slowly the client trickles it.
         let mut message = DeadlineStream::new(&mut stream, Instant::now() + MESSAGE_READ_TIMEOUT);
@@ -1137,23 +1143,24 @@ fn handle_client(
                 let (_, frame) = store
                     .latest()
                     .ok_or_else(|| invalid_data("framebuffer is unavailable"))?;
-                // The video canvas is what this server streams: the captured
-                // framebuffer split into the tiles the negotiation announces.
-                // The answer carries the offer's own master keys — the viewer
-                // generated both directions — and the streams then start.
+                // The video canvas is the virtual display's pixels: the
+                // captured frame fills them at the display's density, split
+                // into the tiles the negotiation announces.
+                let (canvas_width, canvas_height) =
+                    apple_virtual_pixels.unwrap_or((frame.width, frame.height));
                 let tiles = media_negotiation::TILES_PER_FRAME;
                 let answer = media_negotiation::MediaAnswer::from_offer(
                     &offer,
-                    frame.width,
-                    frame.height,
+                    canvas_width,
+                    canvas_height,
                     tiles,
                 )?;
                 let message = answer.message(offer.session);
                 write_all_interruptible(&mut stream, &message, shutdown)?;
                 crate::log_debug!(
                     "rfb: sent the Apple media answer for {}x{} ({} tiles, audio ssrc {:#x}, video ssrc {:#x})",
-                    frame.width,
-                    frame.height,
+                    canvas_width,
+                    canvas_height,
                     answer.tiles,
                     answer.audio_ssrc,
                     answer.video_ssrc
@@ -1169,6 +1176,8 @@ fn handle_client(
                             answer.video_ssrc,
                             frame.width,
                             frame.height,
+                            canvas_width,
+                            canvas_height,
                             tiles,
                             crate::media_rtp::VIDEO_FPS,
                             peer,
@@ -1220,7 +1229,7 @@ fn handle_client(
                     .unwrap_or("");
                 crate::log_debug!(
                     "rfb: Apple SetDisplayConfiguration {length} bytes, display {name:?}: {}",
-                    hex_head(&payload, 96)
+                    hex_head(&payload, 320)
                 );
                 drop(message);
                 // Answer with the layout for the virtual display: the first
@@ -1270,6 +1279,7 @@ fn handle_client(
                     {
                         apple_virtual_ratio = ratio_x;
                         apple_virtual_points = Some((pt_w as u16, pt_h as u16));
+                        apple_virtual_pixels = Some((px_w, px_h));
                         // The client's factor applies to the display's
                         // pixels; the frame stands in for them at the
                         // display ratio, so the rendered scale is the

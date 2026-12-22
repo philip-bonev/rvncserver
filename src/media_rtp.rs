@@ -588,6 +588,8 @@ pub fn start_video_stream(
     video_ssrc: u32,
     width: u32,
     height: u32,
+    canvas_width: u32,
+    canvas_height: u32,
     tiles: u32,
     fps: u32,
     peer: IpAddr,
@@ -626,6 +628,8 @@ pub fn start_video_stream(
                 video_ssrc,
                 width,
                 height,
+                canvas_width,
+                canvas_height,
                 tiles,
                 fps,
                 peer,
@@ -651,6 +655,8 @@ fn run_video_stream(
     video_ssrc: u32,
     width: u32,
     height: u32,
+    canvas_width: u32,
+    canvas_height: u32,
     tiles: u32,
     fps: u32,
     peer: IpAddr,
@@ -702,28 +708,34 @@ fn run_video_stream(
             rtp_receivers.push(SrtpReceiver::new(Arc::new(keys)));
         }
     }
-    let mut encoders: Vec<VideoEncoder> = Vec::new();
-    for (_, strip_height) in &strips {
-        match VideoEncoder::new(
-            Codec::Hevc,
-            width,
-            *strip_height,
-            fps,
-            (width as usize * height as usize * fps as usize / 15).clamp(1_000_000, 20_000_000)
-                / tiles as usize,
-        ) {
-            Ok(encoder) => encoders.push(encoder),
-            Err(error) => {
-                crate::log_error!("media: the video encoder will not open: {error}");
-                return;
-            }
+    // The tiles are pictures of one coded sequence: they reference each
+    // other, so one encoder produces them in decode order and the streams
+    // only carry them to their own SSRCs. One tile picture is one strip of
+    // the canvas, fed from the matching strip of the captured frame.
+    let mut encoder = match VideoEncoder::new(
+        Codec::Hevc,
+        width,
+        height / tiles,
+        canvas_width,
+        canvas_height / tiles,
+        fps * tiles,
+        (canvas_width as usize * canvas_height as usize * fps as usize / 40)
+            .clamp(2_000_000, 20_000_000),
+    ) {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            crate::log_error!("media: the video encoder will not open: {error}");
+            return;
         }
-    }
+    };
 
     crate::log_info!(
-        "media: streaming {width}x{height} as {tiles} HEVC tile(s) to {video_destination}"
+        "media: streaming {width}x{height} on a {canvas_width}x{canvas_height} canvas as \
+         {tiles} HEVC tile(s) to {video_destination}"
     );
-    let mut donl: Vec<u16> = vec![0; tiles as usize];
+    // One decoding order number per picture across all tiles: the pictures
+    // form one sequence and the viewer orders them by it.
+    let mut donl: u16 = 0;
     let mut picture_counter: u16 = 0;
     let mut last_sequence = 0u64;
     let mut last_picture = Instant::now();
@@ -775,17 +787,18 @@ fn run_video_stream(
             let stride = width as usize * 4;
             let start = y as usize * stride;
             let end = start + strip_height as usize * stride;
-            let key_frame = need_keyframe || donl[tile] == 0;
-            let nals =
-                match encoders[tile].encode_strided(&frame.data[start..end], stride, key_frame) {
-                    Ok(nals) => nals,
-                    Err(error) => {
-                        crate::log_warn!("media: the tile {tile} encoder failed: {error}");
-                        continue;
-                    }
-                };
-            let packets = packetize(&nals, donl[tile], MAX_PAYLOAD);
-            donl[tile] = donl[tile].wrapping_add(1);
+            // The refresh picture is the first tile's: the parameter sets
+            // and the IRAP travel with it and the rest of the frame follows.
+            let key_frame = need_keyframe && tile == 0;
+            let nals = match encoder.encode_strided(&frame.data[start..end], stride, key_frame) {
+                Ok(nals) => nals,
+                Err(error) => {
+                    crate::log_warn!("media: the tile {tile} picture failed: {error}");
+                    continue;
+                }
+            };
+            let packets = packetize(&nals, donl, MAX_PAYLOAD);
+            donl = donl.wrapping_add(1);
             let count = u16::try_from(packets.len()).unwrap_or(u16::MAX);
             for packet in &packets {
                 let sealed = senders[tile].protect(

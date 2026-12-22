@@ -124,7 +124,6 @@ pub struct MediaAnswer {
     pub width: u32,
     pub height: u32,
     pub tiles: u32,
-    pub audio: bool,
 }
 
 impl MediaAnswer {
@@ -145,7 +144,6 @@ impl MediaAnswer {
             width,
             height,
             tiles,
-            audio: true,
         })
     }
 
@@ -180,14 +178,20 @@ impl MediaAnswer {
     /// The audio stream's plist: the identity of this server and the
     /// MediaBlob the viewer reads the stream's parameters from.
     fn audio_plist(&self) -> Vec<u8> {
-        let blob = media_blob(MODE_AUDIO, self.audio_ssrc, false, self.audio);
+        let blob = media_blob(MODE_AUDIO, self.audio_ssrc, 0, 0, 0);
         offer_plist(MODE_AUDIO, &call_id(), &endpoint_info(), &blob)
     }
 
     /// The video stream's plist. Its MediaBlob answers with the canvas the
     /// tiles are rendered at.
     fn video_plist(&self) -> Vec<u8> {
-        let blob = video_answer_blob(self.video_ssrc, self.width, self.height, self.tiles);
+        let blob = media_blob(
+            MODE_VIDEO,
+            self.video_ssrc,
+            self.width,
+            self.height,
+            self.tiles,
+        );
         offer_plist(MODE_VIDEO, &call_id(), &endpoint_info(), &blob)
     }
 }
@@ -247,12 +251,6 @@ impl Pb {
         out.extend_from_slice(value);
         Pb(out)
     }
-
-    fn raw(self, value: &[u8]) -> Self {
-        let mut out = self.0;
-        out.extend_from_slice(value);
-        Pb(out)
-    }
 }
 
 fn varint(out: &mut Vec<u8>, mut value: u64) {
@@ -263,53 +261,25 @@ fn varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
-/// The audio/video bitrate ladder macOS's viewer knows; the answer reports
-/// the same tiers so both sides agree on what fits the link.
-const STREAM_TIERS: [(u64, u64, Option<u64>); 10] = [
-    (0, 40_000_000, Some(12288)),
-    (0, 6_000_000, Some(131072)),
-    (4074, 0, Some(16384)),
-    (16, 4100, None),
-    (0, 75_000_000, Some(524288)),
-    (0, 20_000_000, Some(98304)),
-    (4, 6500, None),
-    (0, 60_000_000, Some(262144)),
-    (1, 299, None),
-    (0, 100_000_000, Some(1048576)),
-];
-
-/// The shared tail of the media blobs: the user agent, the bitrate ladder
-/// and the trailing scalars macOS's blobs carry.
-fn media_blob_tail() -> Vec<u8> {
-    let mut out = Pb(Vec::new()).bytes(6, USER_AGENT.as_bytes()).int(8, 0);
-    for (first, second, third) in STREAM_TIERS {
-        let mut entry = Pb(Vec::new()).int(1, first).int(2, second);
-        if let Some(third) = third {
-            entry = entry.int(3, third);
-        }
-        out = out.bytes(9, &entry.0);
-    }
-    out.int(13, ntp_now()).int(14, 2).int(16, 0).int(18, 1).0
-}
-
-/// The audio media blob: its session id and the audio gate value.
-fn media_blob(mode: i64, session_id: u32, _video: bool, audio: bool) -> Vec<u8> {
+/// The media blob of an answer: what the viewer reads back from the
+/// negotiation. It carries the stream's identity and, for video, the canvas
+/// the tiles cover; the offer's capability lists stay in the offer.
+fn media_blob(mode: i64, session_id: u32, width: u32, height: u32, tiles: u32) -> Vec<u8> {
     let inner = if mode == MODE_VIDEO {
         Pb(Vec::new())
             .int(1, u64::from(session_id))
             .int(2, 1)
-            .int(6, u64::from(TILES_PER_FRAME))
+            .int(4, u64::from(width))
+            .int(5, u64::from(height))
+            .int(6, u64::from(tiles))
             .int(7, 0)
-            .int(8, 63)
-            .int(9, 1)
-            .int(12, 1)
             .0
     } else {
         Pb(Vec::new())
             .int(1, u64::from(session_id))
             .int(2, 0)
             .int(3, 0)
-            .int(4, if audio { 24191 } else { 1000 })
+            .int(4, 24191)
             .int(5, 0)
             .int(6, 0)
             .0
@@ -318,40 +288,8 @@ fn media_blob(mode: i64, session_id: u32, _video: bool, audio: bool) -> Vec<u8> 
         .int(1, 1)
         .int(2, 1)
         .bytes(if mode == MODE_VIDEO { 5 } else { 3 }, &inner)
-        .raw(&media_blob_tail())
+        .bytes(6, USER_AGENT.as_bytes())
         .0
-}
-
-/// The video media blob of an answer: the canvas the tiles cover.
-fn video_answer_blob(session_id: u32, width: u32, height: u32, tiles: u32) -> Vec<u8> {
-    let inner = Pb(Vec::new())
-        .int(1, u64::from(session_id))
-        .int(2, 1)
-        .int(4, u64::from(width))
-        .int(5, u64::from(height))
-        .int(6, u64::from(tiles))
-        .int(7, 0)
-        .int(8, 63)
-        .int(9, 1)
-        .int(12, 1)
-        .0;
-    Pb(Vec::new())
-        .int(1, 1)
-        .int(2, 1)
-        .bytes(5, &inner)
-        .raw(&media_blob_tail())
-        .0
-}
-
-/// The current time as an NTP timestamp, the field the blobs carry.
-fn ntp_now() -> u64 {
-    const UNIX_TO_NTP: u64 = 2_208_988_800;
-    let since_epoch = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let seconds = since_epoch.as_secs() + UNIX_TO_NTP;
-    let fraction = ((since_epoch.subsec_nanos() as u64) << 32) / 1_000_000_000;
-    (seconds << 32) | fraction
 }
 
 /// Wrap a zlib-compressed media blob into the binary plist the negotiation
@@ -457,14 +395,8 @@ impl<'a> BplistDict<'a> {
 /// negotiation uses.
 fn encode_string(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() + 3);
-    if bytes.len() < 15 {
-        out.push(0x50 | bytes.len() as u8);
-    } else {
-        out.push(0x5f);
-        out.push(0x10); // the length follows as one-byte integer marker
-        out.push(bytes.len() as u8);
-    }
+    let mut out = Vec::with_capacity(bytes.len() + 4);
+    encode_length(&mut out, 0x50, bytes.len());
     out.extend_from_slice(bytes);
     out
 }
@@ -476,18 +408,37 @@ fn encode_integer(number: i64) -> Vec<u8> {
     out
 }
 
-/// A data object with a one-byte extended length.
+/// A data object.
 fn encode_data(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() + 3);
-    if bytes.len() < 15 {
-        out.push(0x40 | bytes.len() as u8);
-    } else {
-        out.push(0x4f);
-        out.push(0x10);
-        out.push(bytes.len() as u8);
-    }
+    let mut out = Vec::with_capacity(bytes.len() + 4);
+    encode_length(&mut out, 0x40, bytes.len());
     out.extend_from_slice(bytes);
     out
+}
+
+/// Write one object's length: inline below fifteen bytes, otherwise the
+/// marker followed by the length as a one-, two-, four- or eight-byte
+/// integer object.
+fn encode_length(out: &mut Vec<u8>, marker: u8, length: usize) {
+    if length < 15 {
+        out.push(marker | length as u8);
+        return;
+    }
+    out.push(marker | 0x0f);
+    let be16 = length.min(u16::MAX as usize) as u16;
+    let be32 = length.min(u32::MAX as usize) as u32;
+    if length <= u8::MAX as usize {
+        out.extend_from_slice(&[0x10, length as u8]);
+    } else if length <= u16::MAX as usize {
+        out.extend_from_slice(&[0x11]);
+        out.extend_from_slice(&be16.to_be_bytes());
+    } else if length <= u32::MAX as usize {
+        out.extend_from_slice(&[0x12]);
+        out.extend_from_slice(&be32.to_be_bytes());
+    } else {
+        out.extend_from_slice(&[0x13]);
+        out.extend_from_slice(&(length as u64).to_be_bytes());
+    }
 }
 
 #[cfg(test)]
@@ -511,7 +462,6 @@ mod tests {
             width: 1920,
             height: 1080,
             tiles: TILES_PER_FRAME,
-            audio: true,
         };
         let message = answer.message([7; 16]);
         assert_eq!(message[0], 0x1c, "the media message type");
@@ -557,7 +507,6 @@ mod tests {
             width: 3840,
             height: 2160,
             tiles: TILES_PER_FRAME,
-            audio: true,
         };
         let message = answer.message([5; 16]);
         let offer = MediaOffer::parse(&message[1..]).unwrap();
@@ -605,12 +554,12 @@ mod tests {
         }
     }
 
-    /// The media blobs carry the user agent and the trailing scalars.
+    /// The media blobs carry the user agent.
     #[test]
     fn media_blobs_carry_the_user_agent() {
         for blob in [
-            media_blob(MODE_AUDIO, 1, false, true),
-            video_answer_blob(2, 1920, 1080, 4),
+            media_blob(MODE_AUDIO, 1, 0, 0, 0),
+            media_blob(MODE_VIDEO, 2, 1920, 1080, 4),
         ] {
             assert!(
                 blob.windows(USER_AGENT.len())
@@ -618,5 +567,30 @@ mod tests {
                 "the blob names the media stack"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dump_answer {
+    use super::*;
+
+    /// Diagnostic: write a real answer for external validation.
+    #[test]
+    fn dump_answer_for_validation() {
+        let keys = MediaKeys {
+            audio_viewer: [1; 46],
+            audio_server: [2; 46],
+            video_viewer: [3; 46],
+            video_server: [4; 46],
+        };
+        let answer = MediaAnswer {
+            keys,
+            audio_ssrc: 0xe6ac2a34,
+            video_ssrc: 0xf09175fa,
+            width: 1920,
+            height: 1080,
+            tiles: 4,
+        };
+        std::fs::write("/tmp/opencode/answer.bin", answer.message([7; 16])).unwrap();
     }
 }

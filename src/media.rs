@@ -53,11 +53,15 @@ pub enum Codec {
     Hevc,
 }
 
-/// One video encoder: BGRA frames in, Annex-B NAL units out.
+/// One video encoder: BGRA frames in, Annex-B NAL units out. The frames are
+/// scaled from a source rectangle to the encoder's own size, so one tile of
+/// the captured frame can fill its part of the negotiated canvas.
 pub struct VideoEncoder {
     codec: Codec,
     width: u32,
     height: u32,
+    source_width: u32,
+    source_height: u32,
     frame_rate: i32,
     bit_rate: usize,
     encoder: ffmpeg::encoder::Video,
@@ -76,6 +80,8 @@ impl VideoEncoder {
     /// stream ready to start from an IRAP.
     pub fn new(
         codec: Codec,
+        source_width: u32,
+        source_height: u32,
         width: u32,
         height: u32,
         fps: u32,
@@ -86,13 +92,15 @@ impl VideoEncoder {
             codec,
             width,
             height,
+            source_width,
+            source_height,
             frame_rate: fps as i32,
             bit_rate,
             encoder: open_encoder(codec, width, height, fps, bit_rate)?,
             scaler: Scaler::get(
                 Pixel::BGRA,
-                width,
-                height,
+                source_width,
+                source_height,
                 Pixel::YUV420P,
                 width,
                 height,
@@ -106,7 +114,7 @@ impl VideoEncoder {
             config: Vec::new(),
             config_done: false,
         };
-        let black = vec![0u8; width as usize * height as usize * 4];
+        let black = vec![0u8; source_width as usize * source_height as usize * 4];
         let _ = encoder.encode(&black, true)?;
         encoder.config_done = true;
         Ok(encoder)
@@ -123,7 +131,7 @@ impl VideoEncoder {
     /// produced. With `key_frame` the frame is an IRAP, which also carries
     /// fresh parameter sets.
     pub fn encode(&mut self, bgra: &[u8], key_frame: bool) -> io::Result<Vec<Vec<u8>>> {
-        self.encode_strided(bgra, self.width as usize * 4, key_frame)
+        self.encode_strided(bgra, self.source_width as usize * 4, key_frame)
     }
 
     /// Encode one BGRA frame whose rows are `stride` bytes apart, so a tile
@@ -134,8 +142,9 @@ impl VideoEncoder {
         stride: usize,
         key_frame: bool,
     ) -> io::Result<Vec<Vec<u8>>> {
-        let row_bytes = self.width as usize * 4;
-        if stride < row_bytes || bgra.len() < stride * (self.height as usize - 1) + row_bytes {
+        let row_bytes = self.source_width as usize * 4;
+        if stride < row_bytes || bgra.len() < stride * (self.source_height as usize - 1) + row_bytes
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the frame is smaller than the encoder's dimensions",
@@ -154,8 +163,8 @@ impl VideoEncoder {
 
         // The BGRA source into the scaler's own input frame, respecting the
         // plane stride the library allocates.
-        let mut source = Frame::new(Pixel::BGRA, self.width, self.height);
-        for row in 0..self.height as usize {
+        let mut source = Frame::new(Pixel::BGRA, self.source_width, self.source_height);
+        for row in 0..self.source_height as usize {
             let start = row * stride;
             let source_stride = source.stride(0);
             let row_start = row * source_stride;
@@ -351,7 +360,7 @@ mod tests {
     /// codec configuration the media negotiation carries is those units.
     #[test]
     fn h264_encoder_produces_a_keyframe_with_codec_config() {
-        let mut encoder = VideoEncoder::new(Codec::H264, 64, 48, 30, 1_000_000).unwrap();
+        let mut encoder = VideoEncoder::new(Codec::H264, 64, 48, 64, 48, 30, 1_000_000).unwrap();
         let config = encoder.codec_config().to_vec();
         assert!(!config.is_empty(), "the codec configuration is known");
 
@@ -380,7 +389,7 @@ mod tests {
     /// The HEVC encoder carries VPS/SPS/PPS and starts from an IRAP.
     #[test]
     fn hevc_encoder_produces_a_keyframe_with_codec_config() {
-        let mut encoder = VideoEncoder::new(Codec::Hevc, 64, 48, 30, 1_000_000).unwrap();
+        let mut encoder = VideoEncoder::new(Codec::Hevc, 64, 48, 64, 48, 30, 1_000_000).unwrap();
         let config = encoder.codec_config().to_vec();
         let config_types: Vec<u8> = split_annex_b(&config)
             .iter()
@@ -404,7 +413,7 @@ mod tests {
     /// Subsequent frames encode without repeating the codec configuration.
     #[test]
     fn h264_encoder_encodes_following_frames() {
-        let mut encoder = VideoEncoder::new(Codec::H264, 64, 48, 30, 1_000_000).unwrap();
+        let mut encoder = VideoEncoder::new(Codec::H264, 64, 48, 64, 48, 30, 1_000_000).unwrap();
         let frame = vec![77u8; 64 * 48 * 4];
         let _ = encoder.encode(&frame, true).unwrap();
         let units = encoder.encode(&frame, false).unwrap();
@@ -420,7 +429,7 @@ mod tests {
     /// A strided frame encodes a tile of a larger frame in place.
     #[test]
     fn strided_encoding_reads_the_tile_rows() {
-        let mut encoder = VideoEncoder::new(Codec::Hevc, 64, 16, 30, 1_000_000).unwrap();
+        let mut encoder = VideoEncoder::new(Codec::Hevc, 64, 16, 64, 16, 30, 1_000_000).unwrap();
         // One 64x48 BGRA frame; the tile is the middle 64x16 strip.
         let frame = vec![77u8; 64 * 48 * 4];
         let stride = 64 * 4;
