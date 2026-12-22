@@ -104,7 +104,11 @@ fn main() -> ExitCode {
                     eprintln!("rvncserver: --apple-discover requires --password-file");
                     return ExitCode::FAILURE;
                 };
-                return match rvncserver::rfb::apple_discover::discover(&address, &password) {
+                return match rvncserver::rfb::apple_discover::discover(
+                    &address,
+                    &password,
+                    config.apple_offer.as_deref(),
+                ) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(error) => {
                         eprintln!("rvncserver: apple discovery failed: {error}");

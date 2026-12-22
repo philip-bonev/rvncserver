@@ -175,6 +175,9 @@ pub struct Config {
     /// Study mode: connect to an Apple DH server as a client and print the
     /// protocol messages it sends (experimental).
     pub apple_discover: Option<String>,
+    /// With `apple_discover`: send this captured media offer and print the
+    /// server's media answer in the clear (experimental).
+    pub apple_offer: Option<PathBuf>,
     /// Maximum number of simultaneous RFB clients.
     pub max_clients: usize,
     /// Disconnect clients with no messages and no pending update request
@@ -304,6 +307,7 @@ struct FileConfig {
     enable_clipboard: Option<bool>,
     enable_apple_media: Option<bool>,
     apple_discover: Option<String>,
+    apple_offer: Option<PathBuf>,
     max_clients: Option<usize>,
     client_timeout: Option<u64>,
     handshake_timeout: Option<u64>,
@@ -341,6 +345,7 @@ where
     let mut enable_clipboard = false;
     let mut enable_apple_media = false;
     let mut apple_discover = None;
+    let mut apple_offer = None;
     let mut max_clients = DEFAULT_MAX_CLIENTS;
     let mut client_timeout = DEFAULT_CLIENT_TIMEOUT;
     let mut handshake_timeout = DEFAULT_HANDSHAKE_TIMEOUT;
@@ -368,6 +373,7 @@ where
     let mut enable_clipboard_set = false;
     let mut enable_apple_media_set = false;
     let mut apple_discover_set = false;
+    let mut apple_offer_set = false;
     let mut max_clients_set = false;
     let mut client_timeout_set = false;
     let mut handshake_timeout_set = false;
@@ -737,6 +743,17 @@ where
                 apple_discover_set = true;
                 apple_discover = Some(take_value(inline_value, &mut args, "--apple-discover")?);
             }
+            "--apple-offer" => {
+                if apple_offer_set {
+                    return Err(CliError::DuplicateOption("--apple-offer"));
+                }
+                apple_offer_set = true;
+                apple_offer = Some(PathBuf::from(take_value(
+                    inline_value,
+                    &mut args,
+                    "--apple-offer",
+                )?));
+            }
             "--encodings" => {
                 if encodings_set {
                     return Err(CliError::DuplicateOption("--encodings"));
@@ -795,6 +812,9 @@ where
     }
     if !apple_discover_set {
         apple_discover = file_config.apple_discover;
+    }
+    if !apple_offer_set {
+        apple_offer = file_config.apple_offer;
     }
     if apple_discover.is_some() && password_file.is_none() {
         return Err(CliError::IncompatibleOptions(
@@ -1012,6 +1032,7 @@ where
         enable_clipboard,
         enable_apple_media,
         apple_discover,
+        apple_offer,
         max_clients,
         client_timeout,
         handshake_timeout,
@@ -1219,6 +1240,8 @@ Options:
   --enable-apple-media     Experimental: advertise Apple's High Performance media
                            capability and trace unknown Apple messages
   --disable-apple-media    Disable Apple media advertisement from the config file
+  --apple-offer <PATH>     With --apple-discover: send this captured media offer
+                          and print the server's media answer in the clear.
   --apple-discover <ADDR>  Experimental: connect to an Apple DH server as a client
                            and print the protocol messages it sends
   --encodings <LIST>       Allowed encodings, comma-separated (must include raw)

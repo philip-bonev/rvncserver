@@ -67,7 +67,7 @@ enum Kdf {
 ///
 /// `password_path` points at the server's own username/password file, the
 /// same pair its screen sharing service expects.
-pub fn discover(address: &str, password_path: &Path) -> io::Result<()> {
+pub fn discover(address: &str, password_path: &Path, offer_path: Option<&Path>) -> io::Result<()> {
     let credentials = load_apple_dh_authentication(password_path)?;
     let (username, password) = match &credentials {
         AuthenticationConfig::AppleDh { username, password } => (username, password),
@@ -139,6 +139,18 @@ pub fn discover(address: &str, password_path: &Path) -> io::Result<()> {
         ]),
     )?;
 
+    // A captured viewer offer turns the probe into a media negotiation: the
+    // server answers it with its own 0x1c message, which this client reads
+    // in the clear — the session keys are its own.
+    if let Some(path) = offer_path {
+        let body = std::fs::read(path)?;
+        let mut offer = Vec::with_capacity(body.len() + 1);
+        offer.push(0x1c);
+        offer.extend_from_slice(&body);
+        send_record(&mut live, &offer)?;
+        println!("sent the media offer from {}", path.display());
+    }
+
     // Observe: every record is one server message.
     live.stream
         .set_read_timeout(Some(Duration::from_millis(500)))?;
@@ -158,6 +170,9 @@ pub fn discover(address: &str, password_path: &Path) -> io::Result<()> {
                     count,
                     describe(&buffer[..count])
                 );
+                if buffer[..count].windows(8).any(|w| w == b"bplist00") {
+                    println!("FULL MESSAGE HEX: {}", hex(&buffer[..count]));
+                }
             }
             Err(error)
                 if matches!(

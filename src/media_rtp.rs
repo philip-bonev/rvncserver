@@ -82,6 +82,11 @@ const PAYLOAD_OFFSET: usize = RTP_HEADER + EXTENSION_LEN;
 /// MTU once the SRTP tag is appended.
 const MAX_PAYLOAD: usize = 1300;
 
+/// How long the first picture waits: the viewer settles its session on the
+/// answer first, and the pause separates an answer the viewer dislikes from
+/// a first picture it cannot decode.
+const FIRST_PICTURE_DELAY: Duration = Duration::from_secs(3);
+
 /// How often the host's sender reports go out; the viewer measures its round
 /// trip time from them and treats a silent host as gone.
 const SENDER_REPORT_INTERVAL: Duration = Duration::from_secs(2);
@@ -588,8 +593,6 @@ pub fn start_video_stream(
     video_ssrc: u32,
     width: u32,
     height: u32,
-    canvas_width: u32,
-    canvas_height: u32,
     tiles: u32,
     fps: u32,
     peer: IpAddr,
@@ -628,8 +631,6 @@ pub fn start_video_stream(
                 video_ssrc,
                 width,
                 height,
-                canvas_width,
-                canvas_height,
                 tiles,
                 fps,
                 peer,
@@ -655,8 +656,6 @@ fn run_video_stream(
     video_ssrc: u32,
     width: u32,
     height: u32,
-    canvas_width: u32,
-    canvas_height: u32,
     tiles: u32,
     fps: u32,
     peer: IpAddr,
@@ -716,11 +715,10 @@ fn run_video_stream(
         Codec::Hevc,
         width,
         height / tiles,
-        canvas_width,
-        canvas_height / tiles,
+        width,
+        height / tiles,
         fps * tiles,
-        (canvas_width as usize * canvas_height as usize * fps as usize / 40)
-            .clamp(2_000_000, 20_000_000),
+        (width as usize * height as usize * fps as usize / 30).clamp(2_000_000, 20_000_000),
     ) {
         Ok(encoder) => encoder,
         Err(error) => {
@@ -730,8 +728,7 @@ fn run_video_stream(
     };
 
     crate::log_info!(
-        "media: streaming {width}x{height} on a {canvas_width}x{canvas_height} canvas as \
-         {tiles} HEVC tile(s) to {video_destination}"
+        "media: streaming {width}x{height} as {tiles} HEVC tile(s) to {video_destination}"
     );
     // One decoding order number per picture across all tiles: the pictures
     // form one sequence and the viewer orders them by it.
@@ -767,6 +764,9 @@ fn run_video_stream(
             continue;
         };
         last_sequence = sequence;
+        if started.elapsed() < FIRST_PICTURE_DELAY {
+            continue;
+        }
         if last_picture.elapsed() < frame_interval {
             continue;
         }

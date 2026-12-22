@@ -32,10 +32,6 @@ use crate::media_rtp::{MediaKeys, SRTP_BLOB_LEN as SRTP_KEY_LEN};
 /// The video tiles the display is streamed as.
 pub const TILES_PER_FRAME: u32 = 4;
 
-/// The negotiator modes macOS's viewer uses for its two streams.
-pub const MODE_VIDEO: i64 = 7;
-pub const MODE_AUDIO: i64 = 8;
-
 /// The user agent this server reports in its media blobs.
 const USER_AGENT: &str = "Viceroy 1.7.0";
 
@@ -115,10 +111,11 @@ impl MediaOffer {
     }
 }
 
-/// This server's side of the negotiation: the keys and RTP sources of its
-/// streams, and the canvas they are rendered at.
+/// This server's side of the negotiation: the canvas the tiles are rendered
+/// at and the RTP source ids of its streams. The message carries the plists
+/// of the two streams and nothing else — the master keys are the offer's own,
+/// which both directions are protected with.
 pub struct MediaAnswer {
-    pub keys: MediaKeys,
     pub audio_ssrc: u32,
     pub video_ssrc: u32,
     pub width: u32,
@@ -127,18 +124,15 @@ pub struct MediaAnswer {
 }
 
 impl MediaAnswer {
-    /// The answer to the viewer's `offer`: a `width` x `height` canvas
-    /// streamed as `tiles` video streams. The master keys are the offer's
-    /// own — the viewer generates both directions and reads its answer back
-    /// by them — and the RTP source ids are drawn here.
-    pub fn from_offer(offer: &MediaOffer, width: u32, height: u32, tiles: u32) -> io::Result<Self> {
+    /// A fresh answer for a `width` x `height` canvas streamed as `tiles`
+    /// video streams: random RTP source ids.
+    pub fn new(width: u32, height: u32, tiles: u32) -> io::Result<Self> {
         use std::io::Read as _;
         let mut random = [0u8; 8];
         std::fs::File::open("/dev/urandom")
             .and_then(|mut source| source.read_exact(&mut random))
             .map_err(|error| io::Error::other(format!("no randomness: {error}")))?;
         Ok(MediaAnswer {
-            keys: offer.keys,
             audio_ssrc: u32::from_be_bytes([random[0], random[1], random[2], random[3]]),
             video_ssrc: u32::from_be_bytes([random[4], random[5], random[6], random[7]]),
             width,
@@ -147,56 +141,46 @@ impl MediaAnswer {
         })
     }
 
-    /// Serialize the `0x1c` answer message (type byte included).
-    pub fn message(&self, session: [u8; 16]) -> Vec<u8> {
-        let audio = self.audio_plist();
-        let video = self.video_plist();
-        let size = audio.len() + video.len() + 0xd8;
-        let mut message = vec![0u8; size + 4];
-        message[0] = 0x1c;
-        message[2..4].copy_from_slice(&(size as u16).to_be_bytes());
-        message[4..6].copy_from_slice(&3u16.to_be_bytes()); // message version
-        message[6..10].copy_from_slice(
-            &(stream_flags::FPS60_STREAM1 | stream_flags::NO_CURSOR).to_be_bytes(),
+    /// The body of the answer's media update: the two stream plists behind
+    /// their lengths, reproduced from a macOS server's own answer.
+    pub fn payload(&self) -> Vec<u8> {
+        let audio = stream_plist(
+            &media_blob(self.audio_ssrc, 0, 0, 0, false),
+            &endpoint_info(),
         );
-        message[10..12].copy_from_slice(&(audio.len() as u16).to_be_bytes());
-        message[12..14].copy_from_slice(&(video.len() as u16).to_be_bytes());
-        message[20..36].copy_from_slice(&session);
-        message[36..36 + SRTP_KEY_LEN].copy_from_slice(&self.keys.audio_viewer);
-        message[36 + SRTP_KEY_LEN..36 + 2 * SRTP_KEY_LEN].copy_from_slice(&self.keys.audio_server);
-        let mut at = 36 + 2 * SRTP_KEY_LEN;
-        message[at..at + audio.len()].copy_from_slice(&audio);
-        at += audio.len();
-        message[at..at + SRTP_KEY_LEN].copy_from_slice(&self.keys.video_viewer);
-        at += SRTP_KEY_LEN;
-        message[at..at + SRTP_KEY_LEN].copy_from_slice(&self.keys.video_server);
-        at += SRTP_KEY_LEN;
-        message[at..at + video.len()].copy_from_slice(&video);
-        message
-    }
-
-    /// The audio stream's plist: the identity of this server and the
-    /// MediaBlob the viewer reads the stream's parameters from.
-    fn audio_plist(&self) -> Vec<u8> {
-        let blob = media_blob(MODE_AUDIO, self.audio_ssrc, 0, 0, 0);
-        offer_plist(MODE_AUDIO, &call_id(), &endpoint_info(), &blob)
-    }
-
-    /// The video stream's plist. Its MediaBlob answers with the canvas the
-    /// tiles are rendered at.
-    fn video_plist(&self) -> Vec<u8> {
-        let blob = media_blob(
-            MODE_VIDEO,
-            self.video_ssrc,
-            self.width,
-            self.height,
-            self.tiles,
+        let video = stream_plist(
+            &media_blob(self.video_ssrc, self.width, self.height, self.tiles, true),
+            &endpoint_info(),
         );
-        offer_plist(MODE_VIDEO, &call_id(), &endpoint_info(), &blob)
+        let mut payload = Vec::with_capacity(18 + audio.len() + video.len());
+        payload.extend_from_slice(&2u16.to_be_bytes());
+        payload.extend_from_slice(&2u16.to_be_bytes());
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&(audio.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&(video.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&[0u8; 6]);
+        payload.extend_from_slice(&audio);
+        payload.extend_from_slice(&video);
+        payload
     }
 }
 
-/// The `VCCallInfoBlob` protobuf: who this server is.
+/// The two keys a stream's answer plist carries: the media blob and this
+/// server's own endpoint description.
+fn stream_plist(blob: &[u8], endpoint: &[u8]) -> Vec<u8> {
+    let mut dict = BplistDict::new();
+    dict.insert(
+        "avcMediaStreamNegotiatorMediaBlob",
+        BplistValue::Data(zlib(blob)),
+    );
+    dict.insert(
+        "avcMediaStreamOptionRemoteEndpointInfo",
+        BplistValue::Data(endpoint.to_vec()),
+    );
+    dict.encode()
+}
+
+/// This server's own `VCCallInfoBlob`: who answers the negotiation.
 fn endpoint_info() -> Vec<u8> {
     let mut out = vec![0x08, 0x00, 0x10, 0x01];
     for (tag, text) in [
@@ -212,26 +196,112 @@ fn endpoint_info() -> Vec<u8> {
     out
 }
 
-/// A session call id in the form macOS's viewer writes them.
-fn call_id() -> String {
-    use std::io::Read as _;
-    let mut random = [0u8; 16];
-    if let Ok(mut source) = std::fs::File::open("/dev/urandom") {
-        let _ = source.read_exact(&mut random);
+/// The bitrate ladder a macOS answer reports: the tiers both sides agree
+/// the link can carry. Reproduced byte for byte from the real answer.
+const STREAM_TIERS: [&[u8]; 10] = [
+    &[0x08, 0xea, 0x1f, 0x10, 0x00, 0x18, 0x80, 0x80, 0x01],
+    &[0x08, 0x01, 0x10, 0xab, 0x02],
+    &[0x08, 0x10, 0x10, 0x84, 0x20],
+    &[0x08, 0x04, 0x10, 0xe4, 0x32],
+    &[
+        0x08, 0x00, 0x10, 0x80, 0xda, 0xc4, 0x09, 0x18, 0x80, 0x80, 0x06,
+    ],
+    &[
+        0x08, 0x00, 0x10, 0x80, 0x8e, 0xce, 0x1c, 0x18, 0x80, 0x80, 0x10,
+    ],
+    &[
+        0x08, 0x00, 0x10, 0x80, 0x9b, 0xee, 0x02, 0x18, 0x80, 0x80, 0x08,
+    ],
+    &[0x08, 0x00, 0x10, 0x80, 0xb4, 0x89, 0x13, 0x18, 0x80, 0x60],
+    &[
+        0x08, 0x00, 0x10, 0x80, 0xc2, 0xd7, 0x2f, 0x18, 0x80, 0x80, 0x40,
+    ],
+    &[
+        0x08, 0x00, 0x10, 0xc0, 0xd1, 0xe1, 0x23, 0x18, 0x80, 0x80, 0x20,
+    ],
+];
+
+/// The media blob of an answer: the stream's identity, and for video the
+/// codec this server sends and the canvas its tiles cover. The first codec
+/// entry is the chosen one. The video blob also carries the empty audio
+/// description of its (silent) audio stream.
+fn media_blob(session_id: u32, width: u32, height: u32, tiles: u32, video: bool) -> Vec<u8> {
+    let mut out = Pb(Vec::new()).int(1, 1).int(2, 1);
+    if video {
+        let codecs = Pb(Vec::new())
+            .bytes(3, &codec_entry(VIDEO_PAYLOAD_TYPE_HEVC, HEVC_FLS, 1))
+            .bytes(3, &codec_entry(VIDEO_PAYLOAD_TYPE_AVC, AVC_FLS, 14))
+            .0;
+        let mut desc = Pb(Vec::new())
+            .int(1, u64::from(session_id))
+            .int(2, 0)
+            .raw(&codecs);
+        desc = desc
+            .int(4, u64::from(width))
+            .int(5, u64::from(height))
+            .int(6, u64::from(tiles))
+            .int(7, 1)
+            .int(8, 255)
+            .int(9, 1)
+            .int(12, 1);
+        out = out
+            .bytes(
+                3,
+                &[
+                    0x08, 0x00, 0x10, 0x00, 0x18, 0x00, 0x20, 0x00, 0x28, 0x00, 0x30, 0x01,
+                ],
+            )
+            .bytes(5, &desc.0);
+    } else {
+        let desc = Pb(Vec::new())
+            .int(1, u64::from(session_id))
+            .int(2, 0)
+            .int(3, 0)
+            .int(4, 5632)
+            .int(5, 1536)
+            .int(6, 1)
+            .0;
+        out = out.bytes(3, &desc);
     }
-    random[6] = (random[6] & 0x0f) | 0x40;
-    random[8] = (random[8] & 0x3f) | 0x80;
-    let hex: Vec<String> = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        hex[0..4].concat(),
-        hex[4..6].concat(),
-        hex[6..8].concat(),
-        hex[8..10].concat(),
-        hex[10..16].concat()
-    )
-    .to_uppercase()
+    out = out.bytes(6, USER_AGENT.as_bytes()).int(8, 0);
+    for tier in STREAM_TIERS {
+        out = out.bytes(9, tier);
+    }
+    out.raw(&[0x62, 0x04, 0x08, 0x04, 0x20, 0x04])
+        .int(14, 2)
+        .int(16, 0)
+        .0
 }
+
+/// One codec entry of the video description: its RTP payload type, the
+/// format descriptors and the feature-level string the offer named.
+fn codec_entry(payload_type: u64, fls: &str, kind: u64) -> Vec<u8> {
+    let descriptor = |index: u64| {
+        Pb(Vec::new())
+            .int(1, 1)
+            .int(2, index)
+            .int(3, 128)
+            .int(4, 0)
+            .0
+    };
+    Pb(Vec::new())
+        .int(1, payload_type)
+        .bytes(2, &descriptor(1))
+        .bytes(2, &descriptor(2))
+        .bytes(3, fls.as_bytes())
+        .int(4, kind)
+        .0
+}
+
+/// The RTP payload types the viewer's offer lists for video.
+const VIDEO_PAYLOAD_TYPE_AVC: u64 = 100;
+const VIDEO_PAYLOAD_TYPE_HEVC: u64 = 123;
+
+/// The feature-level strings of the viewer's two video codecs, as its offer
+/// names them.
+const AVC_FLS: &str = "XR:16/9,5/8;LF:-1;POSE:4;AR:16/9,5/8;HTS:2;SW:0;FLS;POS:5;EOD:1;RR:3";
+const HEVC_FLS: &str =
+    "SW:4;RR:3;CABAC;POS:0;LF:-1;XR:16/9,5/8;AR:16/9,5/8;EOD:1;LTR;FLS;HTS:2;MS:-1";
 
 /// A minimal protobuf writer: varints and length-delimited fields only.
 struct Pb(Vec<u8>);
@@ -251,6 +321,12 @@ impl Pb {
         out.extend_from_slice(value);
         Pb(out)
     }
+
+    fn raw(self, value: &[u8]) -> Self {
+        let mut out = self.0;
+        out.extend_from_slice(value);
+        Pb(out)
+    }
 }
 
 fn varint(out: &mut Vec<u8>, mut value: u64) {
@@ -259,54 +335,6 @@ fn varint(out: &mut Vec<u8>, mut value: u64) {
         value >>= 7;
     }
     out.push(value as u8);
-}
-
-/// The media blob of an answer: what the viewer reads back from the
-/// negotiation. It carries the stream's identity and, for video, the canvas
-/// the tiles cover; the offer's capability lists stay in the offer.
-fn media_blob(mode: i64, session_id: u32, width: u32, height: u32, tiles: u32) -> Vec<u8> {
-    let inner = if mode == MODE_VIDEO {
-        Pb(Vec::new())
-            .int(1, u64::from(session_id))
-            .int(2, 1)
-            .int(4, u64::from(width))
-            .int(5, u64::from(height))
-            .int(6, u64::from(tiles))
-            .int(7, 0)
-            .0
-    } else {
-        Pb(Vec::new())
-            .int(1, u64::from(session_id))
-            .int(2, 0)
-            .int(3, 0)
-            .int(4, 24191)
-            .int(5, 0)
-            .int(6, 0)
-            .0
-    };
-    Pb(Vec::new())
-        .int(1, 1)
-        .int(2, 1)
-        .bytes(if mode == MODE_VIDEO { 5 } else { 3 }, &inner)
-        .bytes(6, USER_AGENT.as_bytes())
-        .0
-}
-
-/// Wrap a zlib-compressed media blob into the binary plist the negotiation
-/// carries: the four `avcMediaStreamNegotiator` keys.
-fn offer_plist(mode: i64, call_id: &str, endpoint: &[u8], blob: &[u8]) -> Vec<u8> {
-    let mut dict = BplistDict::new();
-    dict.insert("avcMediaStreamOptionCallID", BplistValue::String(call_id));
-    dict.insert(
-        "avcMediaStreamNegotiatorMediaBlob",
-        BplistValue::Data(zlib(blob)),
-    );
-    dict.insert("avcMediaStreamNegotiatorMode", BplistValue::Integer(mode));
-    dict.insert(
-        "avcMediaStreamOptionRemoteEndpointInfo",
-        BplistValue::Data(endpoint.to_vec()),
-    );
-    dict.encode()
 }
 
 /// Compress a media blob the way the negotiation expects.
@@ -448,74 +476,91 @@ mod tests {
     /// The answer message matches the layout of macOS's own viewer: a
     /// version-3 header, one plist and one SRTP key pair per stream.
     #[test]
-    fn answer_message_layout() {
-        let keys = MediaKeys {
-            audio_viewer: [1; SRTP_KEY_LEN],
-            audio_server: [2; SRTP_KEY_LEN],
-            video_viewer: [3; SRTP_KEY_LEN],
-            video_server: [4; SRTP_KEY_LEN],
-        };
+    /// The answer payload matches the layout of a macOS server's own
+    /// answer: two lengths, a reserved word and the audio and video plists.
+    #[test]
+    fn answer_payload_layout() {
         let answer = MediaAnswer {
-            keys,
-            audio_ssrc: 0x1111_1111,
-            video_ssrc: 0x2222_2222,
+            audio_ssrc: 0x1111_2222,
+            video_ssrc: 0x3333_4444,
             width: 1920,
             height: 1080,
             tiles: TILES_PER_FRAME,
         };
-        let message = answer.message([7; 16]);
-        assert_eq!(message[0], 0x1c, "the media message type");
-        let size = u16::from_be_bytes([message[2], message[3]]) as usize;
-        assert_eq!(size, message.len() - 4, "the size covers the body");
-        assert_eq!(&message[4..6], &3u16.to_be_bytes(), "message version 3");
-        assert_eq!(&message[6..10], &[0, 0, 0, 5], "60 fps and no cursor");
-        let audio_len = u16::from_be_bytes([message[10], message[11]]) as usize;
-        let video_len = u16::from_be_bytes([message[12], message[13]]) as usize;
-        assert_eq!(message.len(), audio_len + video_len + 0xd8 + 4);
-        assert_eq!(&message[20..36], &[7; 16], "the session id");
-        assert_eq!(&message[36..36 + SRTP_KEY_LEN], &[1; SRTP_KEY_LEN]);
+        let payload = answer.payload();
+        let u16_at = |at: usize| u16::from_be_bytes([payload[at], payload[at + 1]]) as usize;
+        assert_eq!(u16_at(0), 2, "the answer's first word");
+        assert_eq!(u16_at(2), 2, "the answer's second word");
         assert_eq!(
-            &message[36 + SRTP_KEY_LEN..36 + 2 * SRTP_KEY_LEN],
-            &[2; SRTP_KEY_LEN]
+            &payload[4..8],
+            &1u32.to_be_bytes(),
+            "the answer's third word"
         );
-        let at = 36 + 2 * SRTP_KEY_LEN;
-        assert_eq!(&message[at..at + 8], b"bplist00", "the audio plist");
-        let at = at + audio_len;
-        assert_eq!(&message[at..at + SRTP_KEY_LEN], &[3; SRTP_KEY_LEN]);
+        let audio_len = u16_at(8);
+        let video_len = u16_at(10);
+        assert_eq!(&payload[12..18], &[0u8; 6], "the reserved bytes");
         assert_eq!(
-            &message[at + SRTP_KEY_LEN..at + 2 * SRTP_KEY_LEN],
-            &[4; SRTP_KEY_LEN]
+            payload.len(),
+            18 + audio_len + video_len,
+            "the lengths cover it"
         );
-        let at = at + 2 * SRTP_KEY_LEN;
-        assert_eq!(&message[at..at + 8], b"bplist00", "the video plist");
+        assert_eq!(&payload[18..26], b"bplist00", "the audio plist comes first");
+        assert_eq!(
+            &payload[18 + audio_len..18 + audio_len + 8],
+            b"bplist00",
+            "the video plist follows"
+        );
     }
 
-    /// The offer parse reads the layout back: flags, lengths, keys and the
-    /// two plists.
+    /// The video blob answers with the codec it sends and the canvas the
+    /// tiles cover, and the plists carry the two keys of a real answer.
     #[test]
-    fn offer_parse_round_trips_the_message_layout() {
-        let keys = MediaKeys {
-            audio_viewer: [9; SRTP_KEY_LEN],
-            audio_server: [8; SRTP_KEY_LEN],
-            video_viewer: [7; SRTP_KEY_LEN],
-            video_server: [6; SRTP_KEY_LEN],
-        };
+    fn answer_carries_the_codec_and_the_canvas() {
         let answer = MediaAnswer {
-            keys,
-            audio_ssrc: 0x3333_3333,
-            video_ssrc: 0x4444_4444,
-            width: 3840,
-            height: 2160,
-            tiles: TILES_PER_FRAME,
+            audio_ssrc: 1,
+            video_ssrc: 2,
+            width: 1920,
+            height: 1080,
+            tiles: 4,
         };
-        let message = answer.message([5; 16]);
-        let offer = MediaOffer::parse(&message[1..]).unwrap();
-        let audio_len = u16::from_be_bytes([message[10], message[11]]) as usize;
-        assert_eq!(
-            offer.audio_plist.len(),
-            audio_len,
-            "the audio plist travels"
-        );
+        let payload = answer.payload();
+        let audio_len = u16::from_be_bytes([payload[8], payload[9]]) as usize;
+        let video = &payload[18 + audio_len..];
+        // The compressed blob must survive its own plist.
+        for plist in [&payload[18..18 + audio_len], video] {
+            let text = String::from_utf8_lossy(plist);
+            assert!(text.contains("avcMediaStreamNegotiatorMediaBlob"));
+            assert!(text.contains("avcMediaStreamOptionRemoteEndpointInfo"));
+            assert!(
+                !text.contains("avcMediaStreamOptionCallID"),
+                "no call id in an answer"
+            );
+            assert!(
+                !text.contains("avcMediaStreamNegotiatorMode"),
+                "no mode in an answer"
+            );
+        }
+    }
+
+    /// The offer parse reads the viewer's own message layout back: flags,
+    /// lengths, the four master keys and the two plists.
+    fn offer_parse_round_trips_the_message_layout() {
+        let mut body = vec![0u8, 0, 0x04, 0xbc, 0, 3, 0, 0, 0, 5, 0x01, 0xb3, 0x02, 0x33];
+        body.resize(19, 0);
+        body.extend_from_slice(&[5u8; 16]); // the session
+        for key in [9u8, 8, 7, 6] {
+            body.extend_from_slice(&[key; SRTP_KEY_LEN]);
+        }
+        let mut audio = b"bplist00".to_vec();
+        audio.resize(435, 0);
+        let mut video = b"bplist00".to_vec();
+        video.resize(566, 0);
+        body.extend_from_slice(&audio);
+        body.extend_from_slice(&video);
+        let size = (body.len() - 3) as u16;
+        body[1..3].copy_from_slice(&size.to_be_bytes());
+
+        let offer = MediaOffer::parse(&body).unwrap();
         assert_eq!(offer.flags, 5);
         assert_eq!(offer.session, [5; 16]);
         assert_eq!(offer.keys.audio_viewer, [9; SRTP_KEY_LEN]);
@@ -558,8 +603,8 @@ mod tests {
     #[test]
     fn media_blobs_carry_the_user_agent() {
         for blob in [
-            media_blob(MODE_AUDIO, 1, 0, 0, 0),
-            media_blob(MODE_VIDEO, 2, 1920, 1080, 4),
+            media_blob(1, 0, 0, 0, false),
+            media_blob(2, 1920, 1080, 4, true),
         ] {
             assert!(
                 blob.windows(USER_AGENT.len())
@@ -577,20 +622,13 @@ mod dump_answer {
     /// Diagnostic: write a real answer for external validation.
     #[test]
     fn dump_answer_for_validation() {
-        let keys = MediaKeys {
-            audio_viewer: [1; 46],
-            audio_server: [2; 46],
-            video_viewer: [3; 46],
-            video_server: [4; 46],
-        };
         let answer = MediaAnswer {
-            keys,
             audio_ssrc: 0xe6ac2a34,
             video_ssrc: 0xf09175fa,
             width: 1920,
             height: 1080,
             tiles: 4,
         };
-        std::fs::write("/tmp/opencode/answer.bin", answer.message([7; 16])).unwrap();
+        std::fs::write("/tmp/opencode/answer.bin", answer.payload()).unwrap();
     }
 }
