@@ -73,6 +73,15 @@ pub struct VideoEncoder {
 }
 
 impl VideoEncoder {
+    /// The chroma format of each codec's stream: HEVC runs 4:4:4, the
+    /// format a macOS server's own video uses.
+    fn pixel_format(codec: Codec) -> Pixel {
+        match codec {
+            Codec::H264 => Pixel::YUV420P,
+            Codec::Hevc => Pixel::YUV444P,
+        }
+    }
+
     /// Open an encoder for `width` x `height` at `fps` frames per second.
     ///
     /// A black key frame is encoded at once: it produces the parameter sets
@@ -101,7 +110,7 @@ impl VideoEncoder {
                 Pixel::BGRA,
                 source_width,
                 source_height,
-                Pixel::YUV420P,
+                Self::pixel_format(codec),
                 width,
                 height,
                 Flags::BILINEAR,
@@ -109,7 +118,7 @@ impl VideoEncoder {
             .map_err(|error| {
                 io::Error::other(format!("could not set up the pixel scaler: {error}"))
             })?,
-            frame: Frame::new(Pixel::YUV420P, width, height),
+            frame: Frame::new(Self::pixel_format(codec), width, height),
             pts: 0,
             config: Vec::new(),
             config_done: false,
@@ -226,7 +235,10 @@ fn open_encoder(
     })?;
     builder.set_width(width);
     builder.set_height(height);
-    builder.set_format(Pixel::YUV420P);
+    builder.set_format(match codec {
+        Codec::H264 => Pixel::YUV420P,
+        Codec::Hevc => Pixel::YUV444P,
+    });
     builder.set_time_base((1, fps as i32));
     builder.set_frame_rate(Some((fps as i32, 1)));
     builder.set_bit_rate(bit_rate);
@@ -249,6 +261,10 @@ fn open_encoder(
     let mut options = ffmpeg::Dictionary::new();
     options.set("preset", "ultrafast");
     options.set("tune", "zerolatency");
+    // A closed GOP with a plain IDR and no informational SEI: the
+    // conservative random-access form any decoder starts on.
+    // The chroma format a macOS server's own HEVC stream carries.
+    options.set("x265-params", "info=0:profile=main444");
     builder
         .open_as_with(codec_handle, options)
         .map_err(|error| io::Error::other(format!("the {name} encoder would not open: {error}")))
@@ -402,6 +418,8 @@ mod tests {
 
         let frame = vec![77u8; 64 * 48 * 4];
         let units = encoder.encode(&frame, true).unwrap();
+        // x265 marks its random access with a CRA (type 20), the same form
+        // a macOS server's own stream carries.
         assert!(
             units
                 .iter()

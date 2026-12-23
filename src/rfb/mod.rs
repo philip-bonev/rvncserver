@@ -31,7 +31,7 @@ mod damage;
 mod encoding;
 mod hextile;
 mod listener;
-mod media_negotiation;
+pub(crate) mod media_negotiation;
 mod pixel;
 mod security;
 mod tight;
@@ -1129,6 +1129,9 @@ fn handle_client(
                 read_exact_interruptible(&mut message, &mut body[3..], shutdown)?;
                 drop(message);
                 let offer = media_negotiation::MediaOffer::parse(&body)?;
+                if let Err(error) = std::fs::write("/tmp/opencode/session-offer.bin", &body) {
+                    crate::log_warn!("rfb: cannot keep the media offer: {error}");
+                }
                 crate::log_debug!(
                     "rfb: Apple media offer: flags {:#x}, audio plist {} B, video plist {} B",
                     offer.flags,
@@ -1166,6 +1169,7 @@ fn handle_client(
                         match crate::media_rtp::start_video_stream(
                             Arc::clone(store),
                             offer.keys,
+                            answer.audio_ssrc,
                             answer.video_ssrc,
                             frame.width,
                             frame.height,

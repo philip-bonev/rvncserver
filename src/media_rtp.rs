@@ -55,7 +55,8 @@ pub const VIDEO_PORT: u16 = 5901;
 /// The audio payload type the negotiation announces.
 pub const AUDIO_PAYLOAD_TYPE: u8 = 101;
 
-/// The HEVC payload type the viewer's offer lists for video.
+/// The video payload type this server streams: HEVC, the stream a macOS
+/// server itself sends.
 pub const VIDEO_PAYLOAD_TYPE: u8 = 123;
 
 /// The picture rate the stream configuration announces and the stream is
@@ -75,17 +76,9 @@ const RTP_HEADER: usize = 12;
 /// The length of Apple's RTP header extension (header plus four data bytes).
 const EXTENSION_LEN: usize = 8;
 
-/// Where the payload starts in an RTP packet that carries the extension.
-const PAYLOAD_OFFSET: usize = RTP_HEADER + EXTENSION_LEN;
-
 /// The largest RTP payload the packetizer produces, well under the path
 /// MTU once the SRTP tag is appended.
 const MAX_PAYLOAD: usize = 1300;
-
-/// How long the first picture waits: the viewer settles its session on the
-/// answer first, and the pause separates an answer the viewer dislikes from
-/// a first picture it cannot decode.
-const FIRST_PICTURE_DELAY: Duration = Duration::from_secs(3);
 
 /// How often the host's sender reports go out; the viewer measures its round
 /// trip time from them and treats a silent host as gone.
@@ -254,24 +247,27 @@ impl SrtpSender {
         pt: u8,
         marker: bool,
         timestamp: u32,
-        count: u16,
-        counter: u16,
+        extension: Option<[u8; EXTENSION_LEN]>,
         payload: &[u8],
     ) -> Vec<u8> {
         let sequence = self.index as u16;
         let rollover = (self.index >> 16) as u32;
-        let mut packet = Vec::with_capacity(PAYLOAD_OFFSET + payload.len() + TAG_LEN);
-        // V=2 with the extension bit; one-byte payload type and marker.
-        packet.push(0x90);
+        let header = RTP_HEADER + extension.map_or(0, |_| EXTENSION_LEN);
+        let mut packet = Vec::with_capacity(header + payload.len() + TAG_LEN);
+        // V=2 with the extension bit when there is one; the payload type
+        // and marker follow. Audio carries no extension.
+        packet.push(if extension.is_some() { 0x90 } else { 0x80 });
         packet.push(pt & 0x7f | if marker { 0x80 } else { 0 });
         packet.extend_from_slice(&sequence.to_be_bytes());
         packet.extend_from_slice(&timestamp.to_be_bytes());
         packet.extend_from_slice(&self.ssrc.to_be_bytes());
-        packet.extend_from_slice(&header_extension(count, counter));
+        if let Some(extension) = extension {
+            packet.extend_from_slice(&extension);
+        }
         packet.extend_from_slice(payload);
         self.keys.apply(
             self.keys.rtp_iv(self.ssrc, self.index),
-            &mut packet[PAYLOAD_OFFSET..],
+            &mut packet[header..],
         );
         let tag = self.keys.tag(&[&packet, &rollover.to_be_bytes()]);
         packet.extend_from_slice(&tag);
@@ -472,17 +468,49 @@ struct PicturePacket {
 /// the FU header for fragments), single units keep it in front of their
 /// body, and long units are fragmented into type-49 units.
 fn packetize(nals: &[Vec<u8>], donl: u16, max_payload: usize) -> Vec<PicturePacket> {
+    // The packet types of Apple's HEVC variant of RFC 7798: aggregation
+    // and fragmentation, each carrying the picture's decoding order number.
+    const NAL_AP: u8 = 48;
     const NAL_FU: u8 = 49;
+    let header = 2usize;
     let mut packets = Vec::new();
-    for nal in nals {
-        let nal = media::strip_start_code(nal);
+    // The parameter sets travel aggregated in one packet, as the real
+    // server's stream does.
+    let bare: Vec<&[u8]> = nals
+        .iter()
+        .map(|nal| media::strip_start_code(nal))
+        .collect();
+    let is_parameter_set = |nal: &[u8]| nal.len() >= 2 && matches!((nal[0] >> 1) & 0x3f, 32..=34);
+    let parameter_sets: Vec<&[u8]> = bare
+        .iter()
+        .copied()
+        .filter(|nal| is_parameter_set(nal))
+        .collect();
+    if parameter_sets.len() > 1 {
+        let mut payload = vec![(NAL_AP << 1) | 0, 1];
+        payload.extend_from_slice(&donl.to_be_bytes());
+        for nal in &parameter_sets {
+            payload.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            payload.extend_from_slice(nal);
+        }
+        if payload.len() <= max_payload {
+            packets.push(PicturePacket {
+                payload,
+                marker: false,
+            });
+        }
+    }
+    for nal in bare {
+        if is_parameter_set(nal) && parameter_sets.len() > 1 {
+            continue;
+        }
         if nal.len() < 3 {
             continue;
         }
-        let body = &nal[2..];
-        if 4 + body.len() <= max_payload {
-            let mut payload = Vec::with_capacity(4 + body.len());
-            payload.extend_from_slice(&nal[..2]);
+        let body = &nal[header..];
+        if 2 + header + body.len() <= max_payload {
+            let mut payload = Vec::with_capacity(header + 2 + body.len());
+            payload.extend_from_slice(&nal[..header]);
             payload.extend_from_slice(&donl.to_be_bytes());
             payload.extend_from_slice(body);
             packets.push(PicturePacket {
@@ -517,6 +545,39 @@ fn packetize(nals: &[Vec<u8>], donl: u16, max_payload: usize) -> Vec<PicturePack
         last.marker = true;
     }
     packets
+}
+
+/// One line of what the viewer's report carries: its source, the sources it
+/// reports on and the loss it saw. A receiver report naming one of this
+/// server's SSRCs means the packets arrive; silence means they do not.
+fn describe_report(report: &[u8]) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    while at + 8 <= report.len() {
+        let length = (usize::from(u16::from_be_bytes([report[at + 2], report[at + 3]])) + 1) * 4;
+        if length < 8 || at + length > report.len() {
+            break;
+        }
+        let packet = &report[at..at + length];
+        let pt = packet[1];
+        let source = u32::from_be_bytes(packet[4..8].try_into().unwrap_or([0; 4]));
+        out.push_str(&format!("pt {pt} from {source:#010x}"));
+        if pt == 201 {
+            let mut block = 8;
+            while block + 24 <= length {
+                let ssrc =
+                    u32::from_be_bytes(packet[block..block + 4].try_into().unwrap_or([0; 4]));
+                let lost = packet[block + 7];
+                out.push_str(&format!(", on {ssrc:#010x} lost {lost}"));
+                block += 24;
+            }
+        } else {
+            out.push_str(&format!(" fmt {}", packet[0] & 0x1f));
+        }
+        out.push(' ');
+        at += length;
+    }
+    out
 }
 
 /// What the viewer's feedback asks of the host.
@@ -564,7 +625,13 @@ fn parse_feedback(report: &[u8]) -> Feedback {
             }
             // Payload feedback: a picture-loss indication, or a full intra
             // request (also in its RFC 2032 form).
-            (206, 1) | (206, 4) | (192, _) => feedback.keyframe = true,
+            (206, 1) | (206, 4) | (192, _) => {
+                feedback.keyframe = true;
+                crate::log_info!(
+                    "media: key frame requested (pt {pt} fmt {fmt}, {:02x?})",
+                    &packet[..packet.len().min(16)]
+                );
+            }
             _ => {}
         }
         at += length;
@@ -590,6 +657,7 @@ impl Drop for StreamGuard {
 pub fn start_video_stream(
     store: Arc<FrameStore>,
     keys: MediaKeys,
+    audio_ssrc: u32,
     video_ssrc: u32,
     width: u32,
     height: u32,
@@ -628,6 +696,7 @@ pub fn start_video_stream(
                 },
                 store,
                 keys,
+                audio_ssrc,
                 video_ssrc,
                 width,
                 height,
@@ -653,6 +722,7 @@ fn run_video_stream(
     sockets: VideoSockets,
     store: Arc<FrameStore>,
     keys: MediaKeys,
+    audio_ssrc: u32,
     video_ssrc: u32,
     width: u32,
     height: u32,
@@ -681,14 +751,16 @@ fn run_video_stream(
 
     // The picture is split into horizontal strips, each its own RTP source;
     // the lowest SSRC is the top tile.
-    let strip_height = height / tiles;
+    // The tiles are 16-row aligned, the height a real stream's own tiles
+    // carry (1080/4 rounds up to 272); the canvas is the captured frame.
+    let strip_height = ((height / tiles + 15) / 16) * 16;
     let strips: Vec<(u32, u32)> = (0..tiles)
         .map(|tile| {
-            let y = tile * strip_height;
+            let y = tile * (height / tiles);
             let h = if tile + 1 == tiles {
                 height - y
             } else {
-                strip_height
+                height / tiles
             };
             (y, h)
         })
@@ -697,9 +769,25 @@ fn run_video_stream(
         .map(|tile| SrtpSender::new(Arc::clone(&video_keys), video_ssrc.wrapping_add(tile)))
         .collect();
     let mut report_sender = SrtcpSender::new(Arc::clone(&report_keys));
+    let audio_keys = match SessionKeys::derive(&keys.audio_server, false) {
+        Ok(keys) => Arc::new(keys),
+        Err(error) => {
+            crate::log_error!("media: the audio keys will not derive: {error}");
+            return;
+        }
+    };
+    let mut audio_sender = SrtpSender::new(audio_keys, audio_ssrc);
+    let audio_destination = SocketAddr::new(peer, AUDIO_PORT);
+    let mut next_audio = Instant::now();
+    let mut audio_sent = 0u64;
     let mut receivers: Vec<SrtcpReceiver> = Vec::new();
     let mut rtp_receivers: Vec<SrtpReceiver> = Vec::new();
-    for blob in [keys.video_viewer, keys.audio_viewer] {
+    for blob in [
+        keys.video_viewer,
+        keys.audio_viewer,
+        keys.video_server,
+        keys.audio_server,
+    ] {
         if let Ok(keys) = SessionKeys::derive(&blob, true) {
             receivers.push(SrtcpReceiver::new(Arc::new(keys)));
         }
@@ -716,7 +804,7 @@ fn run_video_stream(
         width,
         height / tiles,
         width,
-        height / tiles,
+        strip_height,
         fps * tiles,
         (width as usize * height as usize * fps as usize / 30).clamp(2_000_000, 20_000_000),
     ) {
@@ -732,18 +820,23 @@ fn run_video_stream(
     );
     // One decoding order number per picture across all tiles: the pictures
     // form one sequence and the viewer orders them by it.
-    let mut donl: u16 = 0;
+    let mut donl: u16 = 0xea17;
     let mut picture_counter: u16 = 0;
     let mut last_sequence = 0u64;
     let mut last_picture = Instant::now();
     let mut last_sender_report = Instant::now();
     let mut need_keyframe = true;
     let mut viewer_seen = false;
+    let mut first_picture_logged = false;
+    let mut unmatched = 0u64;
+    let mut pictures_dumped = 0u32;
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps).max(1.0));
     let started = Instant::now();
+    let mut first_timestamp = None;
 
     while !stop.load(Ordering::Relaxed) && !shutdown.load(Ordering::Relaxed) {
-        let (feedback, viewer_packets) = drain_feedback(&sockets, &receivers, &mut rtp_receivers);
+        let (feedback, viewer_packets) =
+            drain_feedback(&sockets, &receivers, &mut rtp_receivers, &mut unmatched);
         if viewer_packets > 0 && !viewer_seen {
             viewer_seen = true;
             crate::log_info!("media: the viewer's own stream is arriving on the media ports");
@@ -764,9 +857,6 @@ fn run_video_stream(
             continue;
         };
         last_sequence = sequence;
-        if started.elapsed() < FIRST_PICTURE_DELAY {
-            continue;
-        }
         if last_picture.elapsed() < frame_interval {
             continue;
         }
@@ -780,16 +870,17 @@ fn run_video_stream(
             continue;
         }
         last_picture = Instant::now();
-        let timestamp =
-            (started.elapsed().as_micros() * u128::from(VIDEO_CLOCK) / 1_000_000) as u32;
+        let elapsed = started.elapsed().as_micros() * u128::from(VIDEO_CLOCK) / 1_000_000;
+        let base = *first_timestamp.get_or_insert(elapsed as u32);
+        let timestamp = (elapsed as u32).wrapping_sub(base);
         for tile in 0..tiles as usize {
             let (y, strip_height) = strips[tile];
             let stride = width as usize * 4;
             let start = y as usize * stride;
             let end = start + strip_height as usize * stride;
-            // The refresh picture is the first tile's: the parameter sets
-            // and the IRAP travel with it and the rest of the frame follows.
-            let key_frame = need_keyframe && tile == 0;
+            // A request without a source means every tile refreshes: each
+            // one becomes its own random access picture.
+            let key_frame = need_keyframe;
             let nals = match encoder.encode_strided(&frame.data[start..end], stride, key_frame) {
                 Ok(nals) => nals,
                 Err(error) => {
@@ -799,14 +890,53 @@ fn run_video_stream(
             };
             let packets = packetize(&nals, donl, MAX_PAYLOAD);
             donl = donl.wrapping_add(1);
+            if pictures_dumped < 8 {
+                pictures_dumped += 1;
+                use std::io::Write as _;
+                match std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("/tmp/opencode/media-stream.hevc")
+                {
+                    Ok(mut file) => {
+                        for nal in &nals {
+                            let _ = file.write_all(nal);
+                        }
+                        crate::log_info!(
+                            "media: dumped a picture to /tmp/opencode/media-stream.hevc"
+                        );
+                    }
+                    Err(error) => {
+                        crate::log_warn!("media: cannot write the picture dump: {error}");
+                    }
+                }
+            }
+            if !first_picture_logged {
+                first_picture_logged = true;
+                crate::log_info!(
+                    "media: the first picture is {} NAL unit(s) in {} packet(s)",
+                    nals.len(),
+                    packets.len()
+                );
+            }
             let count = u16::try_from(packets.len()).unwrap_or(u16::MAX);
             for packet in &packets {
+                if pictures_dumped <= 8 {
+                    use std::io::Write as _;
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/opencode/media-packets.rtp")
+                    {
+                        let _ = file.write_all(&(packet.payload.len() as u16).to_be_bytes());
+                        let _ = file.write_all(&packet.payload);
+                    }
+                }
                 let sealed = senders[tile].protect(
                     VIDEO_PAYLOAD_TYPE,
                     packet.marker,
                     timestamp,
-                    count,
-                    picture_counter,
+                    Some(header_extension(count, picture_counter)),
                     &packet.payload,
                 );
                 let _ = sockets.video.send_to(&sealed, video_destination);
@@ -814,6 +944,22 @@ fn run_video_stream(
         }
         picture_counter = picture_counter.wrapping_add(1);
         need_keyframe = false;
+
+        // One 10 ms AAC-ELD silence unit a second... 100 a second: the
+        // session is not considered started without the audio stream.
+        while next_audio <= Instant::now() {
+            let timestamp = (started.elapsed().as_micros() * 48_000 / 1_000_000) as u32;
+            let sealed = audio_sender.protect(
+                AUDIO_PAYLOAD_TYPE,
+                audio_sent == 0,
+                timestamp,
+                None,
+                &[0u8; 4],
+            );
+            let _ = sockets.audio.send_to(&sealed, audio_destination);
+            audio_sent += 1;
+            next_audio += Duration::from_millis(10);
+        }
 
         if last_sender_report.elapsed() >= SENDER_REPORT_INTERVAL {
             last_sender_report = Instant::now();
@@ -823,6 +969,11 @@ fn run_video_stream(
                 let _ = sockets.video.send_to(&sealed, video_destination);
             }
         }
+    }
+    if unmatched > 0 {
+        crate::log_warn!(
+            "media: {unmatched} viewer packet(s) opened with none of the four key slots"
+        );
     }
     crate::log_info!("media: the video stream stopped");
 }
@@ -835,6 +986,7 @@ fn drain_feedback(
     sockets: &VideoSockets,
     receivers: &[SrtcpReceiver],
     rtp_receivers: &mut [SrtpReceiver],
+    unmatched: &mut u64,
 ) -> (Feedback, u64) {
     let mut feedback = Feedback::default();
     let mut viewer_packets = 0u64;
@@ -849,26 +1001,53 @@ fn drain_feedback(
                 continue;
             }
             // RTP payload types stay under 200; the report types do not.
+            let mut opened = false;
             if packet[1] < 192 {
                 for receiver in rtp_receivers.iter_mut() {
                     if receiver.unprotect(packet).is_some() {
                         viewer_packets += 1;
+                        opened = true;
                         break;
                     }
                 }
-                continue;
-            }
-            for receiver in receivers {
-                if let Some(report) = receiver.unprotect(packet) {
-                    let parsed = parse_feedback(&report);
-                    feedback.keyframe |= parsed.keyframe;
-                    feedback.retransmit.extend(parsed.retransmit);
-                    break;
+            } else {
+                for (index, receiver) in receivers.iter().enumerate() {
+                    if let Some(report) = receiver.unprotect(packet) {
+                        let parsed = parse_feedback(&report);
+                        feedback.keyframe |= parsed.keyframe;
+                        feedback.retransmit.extend(parsed.retransmit);
+                        crate::log_info!(
+                            "media: viewer report ({index}): {}",
+                            describe_report(&report)
+                        );
+                        opened = true;
+                        break;
+                    }
                 }
+            }
+            if !opened {
+                *unmatched += 1;
             }
         }
     }
     (feedback, viewer_packets)
+}
+
+/// Diagnostic: open captured video packets with the keys of one session's
+/// offer, so a real server's own stream can be read back and inspected.
+pub fn open_video_packets(keys: &MediaKeys, packets: &[Vec<u8>]) -> Vec<(u32, u32, Vec<u8>)> {
+    let Ok(session) = SessionKeys::derive(&keys.video_server, false) else {
+        return Vec::new();
+    };
+    let mut receiver = SrtpReceiver::new(Arc::new(session));
+    packets
+        .iter()
+        .filter_map(|packet| {
+            receiver
+                .unprotect(packet)
+                .map(|p| (p.timestamp, u32::from(p.sequence), p.payload))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -893,7 +1072,13 @@ mod tests {
         let mut receiver = SrtpReceiver::new(keys);
         sender.index = 0xfffe;
         for expected in 0xfffeu64..0x1_0002 {
-            let packet = sender.protect(123, false, 400, 1, 0, b"\x02\x01\x00\x08\x09");
+            let packet = sender.protect(
+                123,
+                false,
+                400,
+                Some(header_extension(1, 0)),
+                b"\x02\x01\x00\x08\x09",
+            );
             let opened = receiver.unprotect(&packet).expect("the packet decrypts");
             assert_eq!(opened.payload, b"\x02\x01\x00\x08\x09");
             assert_eq!(opened.sequence, expected as u16);
@@ -907,8 +1092,8 @@ mod tests {
         let keys = Arc::new(SessionKeys::derive(&[7; SRTP_BLOB_LEN], false).unwrap());
         let mut sender = SrtpSender::new(Arc::clone(&keys), 1);
         let mut receiver = SrtpReceiver::new(Arc::clone(&keys));
-        let mut packet = sender.protect(123, true, 0, 1, 0, b"payload");
-        packet[PAYLOAD_OFFSET] ^= 1;
+        let mut packet = sender.protect(123, true, 0, Some(header_extension(1, 0)), b"payload");
+        packet[RTP_HEADER + EXTENSION_LEN] ^= 1;
         assert!(receiver.unprotect(&packet).is_none());
     }
 
@@ -943,7 +1128,7 @@ mod tests {
     }
 
     /// A short unit is one packet: the NAL header, the decoding order number
-    /// and the body, exactly as the reference depacketizer expects.
+    /// and the body, exactly as the real server's packets carry.
     #[test]
     fn single_nal_carries_the_donl() {
         let nals = vec![vec![0x02, 0x01, 0x09, 0x09]];
@@ -971,6 +1156,23 @@ mod tests {
         );
         assert!(!packets[0].marker);
         assert!(packets[1].marker, "the last fragment closes the picture");
+    }
+
+    /// The parameter sets of a picture travel aggregated in one packet.
+    #[test]
+    fn parameter_sets_travel_aggregated() {
+        let nals = vec![
+            vec![0, 0, 0, 1, 32 << 1, 1, 1],
+            vec![0, 0, 0, 1, 33 << 1, 1, 2],
+            vec![0, 0, 0, 1, 19 << 1, 1, 3, 4],
+        ];
+        let packets = packetize(&nals, 5, MAX_PAYLOAD);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(
+            packets[0].payload,
+            vec![48 << 1, 1, 0, 5, 0, 3, 32 << 1, 1, 1, 0, 3, 33 << 1, 1, 2]
+        );
+        assert_eq!(packets[1].payload, vec![19 << 1, 1, 0, 5, 3, 4]);
     }
 
     /// The header extension counts the packets of the tile picture and
@@ -1020,5 +1222,116 @@ mod tests {
         let keys = test_keys();
         assert_eq!(keys.video_server, [4; SRTP_BLOB_LEN]);
         assert_ne!(keys.video_viewer, keys.video_server);
+    }
+}
+
+#[cfg(test)]
+mod client_capture {
+    use super::*;
+
+    /// Diagnostic: open the packets a client-side capture saw with this
+    /// session's own keys, and say how they compare with what the server
+    /// wrote out before protecting them.
+    #[test]
+    fn open_the_client_side_packets() {
+        let Ok(offer_body) = std::fs::read("/tmp/opencode/session-offer.bin") else {
+            return;
+        };
+        let offer = crate::rfb::media_negotiation::MediaOffer::parse(&offer_body).unwrap();
+        let keys = SessionKeys::derive(&offer.keys.video_server, false).unwrap();
+        let mut receiver = SrtpReceiver::new(Arc::new(keys));
+        let hex = std::fs::read_to_string("/tmp/opencode/client-side-video.hex").unwrap();
+        let mut opened = 0u32;
+        let mut total_payload = 0usize;
+        let mut first = Vec::new();
+        for line in hex.lines() {
+            if line.len() < 20 {
+                continue;
+            }
+            let bytes: Vec<u8> = (0..line.len() / 2)
+                .map(|i| u8::from_str_radix(&line[i * 2..i * 2 + 2], 16).unwrap_or(0))
+                .collect();
+            if let Some(packet) = receiver.unprotect(&bytes) {
+                opened += 1;
+                total_payload += packet.payload.len();
+                if first.len() < 8 {
+                    first.push((
+                        packet.ssrc,
+                        packet.sequence,
+                        packet.timestamp,
+                        packet.payload.len(),
+                    ));
+                }
+            }
+        }
+        crate::log_info!(
+            "CAPTURE: opened {opened} packets, {total_payload} payload bytes; first {:?}",
+            first
+        );
+
+        // Rebuild the units the way the viewer's depacketizer does and say
+        // whether the stream it sees is the one the encoder produced.
+        let Ok(hex) = std::fs::read_to_string("/tmp/opencode/client-side-video.hex") else {
+            return;
+        };
+        let keys = SessionKeys::derive(&offer.keys.video_server, false).unwrap();
+        let mut receiver = SrtpReceiver::new(Arc::new(keys));
+        let mut pictures: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
+        for line in hex.lines() {
+            if line.len() < 20 {
+                continue;
+            }
+            let bytes: Vec<u8> = (0..line.len() / 2)
+                .map(|i| u8::from_str_radix(&line[i * 2..i * 2 + 2], 16).unwrap_or(0))
+                .collect();
+            let Some(packet) = receiver.unprotect(&bytes) else {
+                continue;
+            };
+            // One payload is one packet of one tile picture: rebuild the
+            // units of that picture and close it at the marker.
+            let picture = pictures.last_mut().unwrap();
+            let payload = &packet.payload;
+            let kind = (payload[0] >> 1) & 0x3f;
+            match kind {
+                48 => {
+                    let mut at = 4;
+                    while at + 2 <= payload.len() {
+                        let size = u16::from_be_bytes([payload[at], payload[at + 1]]) as usize;
+                        at += 2;
+                        if size == 0 || at + size > payload.len() {
+                            break;
+                        }
+                        picture.push(payload[at..at + size].to_vec());
+                        at += size;
+                    }
+                }
+                49 => {
+                    if payload.len() >= 6 {
+                        let flags = payload[2];
+                        let inner = flags & 0x3f;
+                        let mut unit = vec![(payload[0] & 0x81) | (inner << 1), payload[1]];
+                        unit.extend_from_slice(&payload[5..]);
+                        picture.push(unit);
+                    }
+                }
+                _ => {
+                    let mut unit = payload[..2].to_vec();
+                    unit.extend_from_slice(&payload[4..]);
+                    picture.push(unit);
+                }
+            }
+            if packet.marker {
+                pictures.push(Vec::new());
+            }
+        }
+        let rebuilt: Vec<&Vec<u8>> = pictures.iter().flatten().collect();
+        let mut kinds: Vec<u8> = rebuilt.iter().map(|unit| (unit[0] >> 1) & 0x3f).collect();
+        kinds.dedup();
+        crate::log_info!(
+            "CAPTURE: rebuilt {} units in {} pictures; kinds {:?}",
+            rebuilt.len(),
+            pictures.len(),
+            kinds
+        );
     }
 }

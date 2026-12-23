@@ -54,7 +54,6 @@ pub struct MediaOffer {
     pub flags: u32,
     pub audio_plist: Vec<u8>,
     pub video_plist: Vec<u8>,
-    pub session: [u8; 16],
 }
 
 impl MediaOffer {
@@ -79,8 +78,6 @@ impl MediaOffer {
                 "the media offer does not match its own lengths",
             ));
         }
-        let mut session = [0u8; 16];
-        session.copy_from_slice(&body[19..35]);
         let mut keys = MediaKeys {
             audio_viewer: [0; SRTP_KEY_LEN],
             audio_server: [0; SRTP_KEY_LEN],
@@ -106,7 +103,6 @@ impl MediaOffer {
             flags,
             audio_plist,
             video_plist,
-            session,
         })
     }
 }
@@ -229,8 +225,8 @@ fn media_blob(session_id: u32, width: u32, height: u32, tiles: u32, video: bool)
     let mut out = Pb(Vec::new()).int(1, 1).int(2, 1);
     if video {
         let codecs = Pb(Vec::new())
-            .bytes(3, &codec_entry(VIDEO_PAYLOAD_TYPE_HEVC, HEVC_FLS, 1))
             .bytes(3, &codec_entry(VIDEO_PAYLOAD_TYPE_AVC, AVC_FLS, 14))
+            .bytes(3, &codec_entry(VIDEO_PAYLOAD_TYPE_HEVC, HEVC_FLS, 1))
             .0;
         let mut desc = Pb(Vec::new())
             .int(1, u64::from(session_id))
@@ -562,7 +558,6 @@ mod tests {
 
         let offer = MediaOffer::parse(&body).unwrap();
         assert_eq!(offer.flags, 5);
-        assert_eq!(offer.session, [5; 16]);
         assert_eq!(offer.keys.audio_viewer, [9; SRTP_KEY_LEN]);
         assert_eq!(offer.keys.audio_server, [8; SRTP_KEY_LEN]);
         assert_eq!(offer.keys.video_viewer, [7; SRTP_KEY_LEN]);

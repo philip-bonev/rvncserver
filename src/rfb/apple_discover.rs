@@ -142,13 +142,104 @@ pub fn discover(address: &str, password_path: &Path, offer_path: Option<&Path>) 
     // A captured viewer offer turns the probe into a media negotiation: the
     // server answers it with its own 0x1c message, which this client reads
     // in the clear — the session keys are its own.
+    let mut offer_keys = None;
     if let Some(path) = offer_path {
         let body = std::fs::read(path)?;
+        let parsed = crate::rfb::media_negotiation::MediaOffer::parse(&body)?;
+        offer_keys = Some(parsed.keys);
         let mut offer = Vec::with_capacity(body.len() + 1);
         offer.push(0x1c);
         offer.extend_from_slice(&body);
         send_record(&mut live, &offer)?;
         println!("sent the media offer from {}", path.display());
+    }
+
+    // With an offer sent, the server streams its video to the announced
+    // ports; the stream is read back with the offer's own keys and its
+    // payload shape printed.
+    if let Some(keys) = offer_keys {
+        use std::net::UdpSocket;
+        let video = UdpSocket::bind("0.0.0.0:5901")?;
+        let _audio = UdpSocket::bind("0.0.0.0:5900")?;
+        video.set_read_timeout(Some(Duration::from_millis(500)))?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut packets = Vec::new();
+        let mut buffer = [0u8; 2048];
+        while Instant::now() < deadline {
+            if let Ok((count, _)) = video.recv_from(&mut buffer) {
+                packets.push(buffer[..count].to_vec());
+            }
+        }
+        println!("received {} video packets", packets.len());
+        let payloads = crate::media_rtp::open_video_packets(&keys, &packets);
+        // Rebuild the units exactly as the viewer's depacketizer does and
+        // keep the stream for inspection.
+        {
+            let mut stream = Vec::new();
+            let mut units: Vec<Vec<u8>> = Vec::new();
+            for (_, _, payload) in &payloads {
+                let kind = (payload[0] >> 1) & 0x3f;
+                match kind {
+                    48 => {
+                        let mut at = 4;
+                        while at + 2 <= payload.len() {
+                            let size = u16::from_be_bytes([payload[at], payload[at + 1]]) as usize;
+                            at += 2;
+                            if at + size > payload.len() {
+                                break;
+                            }
+                            units.push(payload[at..at + size].to_vec());
+                            at += size;
+                        }
+                    }
+                    49 => {
+                        if payload.len() >= 6 {
+                            let flags = payload[2];
+                            let mut unit =
+                                vec![(payload[0] & 0x81) | ((flags & 0x3f) << 1), payload[1]];
+                            unit.extend_from_slice(&payload[5..]);
+                            units.push(unit);
+                        }
+                    }
+                    _ => {
+                        let mut unit = payload[..2].to_vec();
+                        unit.extend_from_slice(&payload[4..]);
+                        units.push(unit);
+                    }
+                }
+            }
+            for unit in &units {
+                stream.extend_from_slice(&[0, 0, 0, 1]);
+                stream.extend_from_slice(unit);
+            }
+            let _ = std::fs::write("/tmp/opencode/real-stream.hevc", &stream);
+            println!(
+                "rebuilt {} units to /tmp/opencode/real-stream.hevc",
+                units.len()
+            );
+        }
+        for (timestamp, _seq, payload) in payloads.iter().take(6) {
+            let kind = (payload[0] >> 1) & 0x3f;
+            println!(
+                "  ts {timestamp} payload {} B, NAL type {kind}, head {:02x?}",
+                payload.len(),
+                &payload[..payload.len().min(8)]
+            );
+            // The aggregation packet of the first picture carries the
+            // parameter sets: print them in full.
+            if kind == 48 {
+                let mut at = 4;
+                while at + 2 <= payload.len() {
+                    let size = u16::from_be_bytes([payload[at], payload[at + 1]]) as usize;
+                    at += 2;
+                    if at + size > payload.len() {
+                        break;
+                    }
+                    println!("    unit {} B: {:02x?}", size, &payload[at..at + size]);
+                    at += size;
+                }
+            }
+        }
     }
 
     // Observe: every record is one server message.
