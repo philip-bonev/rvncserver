@@ -410,6 +410,7 @@ fn handle_client(
         drawn_cursor: None,
         desktop_size_enabled: false,
         armed: None,
+        media_streaming: false,
         repaint_owed: true,
         scale: 1.0,
         scale_filter: config.scale_filter,
@@ -452,6 +453,10 @@ fn handle_client(
         if shutdown.load(Ordering::Acquire) {
             return Err(shutdown_error());
         }
+
+        // While the media stream carries the picture, the framebuffer
+        // channel stays silent the way a macOS server's does.
+        update_state.media_streaming = media_stream.is_some();
 
         if update_state.pending_update.is_some() {
             service_pending_update(&mut stream, store, &mut update_state, shutdown)?;

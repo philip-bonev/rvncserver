@@ -144,6 +144,9 @@ impl ClientUpdateState {
     /// since the last one finished. Client requests take priority: pushed
     /// updates are only synthesized when no request is outstanding.
     pub(super) fn arm_push_if_due(&mut self) {
+        if self.media_streaming {
+            return;
+        }
         if self.pending_update.is_some() {
             return;
         }
@@ -185,6 +188,11 @@ pub(super) struct ClientUpdateState {
     pub(super) scale_filter: ScaleFilter,
     /// Apple RFB 3.889 push updates armed by `AutoFrameBufferUpdate`.
     pub(super) armed: Option<ArmedPush>,
+    /// A High Performance media stream is carrying the picture on this
+    /// session. A macOS server then sends no framebuffer updates at all —
+    /// the picture is the RTP stream — so requests and armed pushes are
+    /// consumed without an answer while this is set.
+    pub(super) media_streaming: bool,
     pub(super) zrle_compressor: StreamCompressor,
     pub(super) zlib_compressor: StreamCompressor,
     pub(super) tight: TightState,
@@ -335,6 +343,12 @@ pub(super) fn handle_update_request(
     // damage it covers is in the frame's own pixels.
     let requested = crate::rfb::to_frame_rect(requested, state.scale);
 
+    if state.media_streaming {
+        // The RTP stream is the picture; a macOS server answers no
+        // framebuffer requests while it streams.
+        return Ok(());
+    }
+
     if state.pending_update.take().is_some() {
         // A client should normally wait for its outstanding incremental
         // request, but finish the previous request safely if it pipelines one.
@@ -438,6 +452,10 @@ pub(super) fn service_pending_update(
         Some(pending) => pending,
         None => return Ok(()),
     };
+    if state.media_streaming {
+        state.pending_update = None;
+        return Ok(());
+    }
     if pending.full {
         if state
             .full_refresh_allowed_at
@@ -2007,6 +2025,7 @@ pub(crate) fn test_update_state(encoding: Encoding, copy_rect_enabled: bool) -> 
         drawn_cursor: None,
         desktop_size_enabled: false,
         armed: None,
+        media_streaming: false,
         session_size: (1, 1),
     }
 }

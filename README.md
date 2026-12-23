@@ -153,6 +153,11 @@ captured framebuffer stands in for it at the ratio between the two.
 is answered the way a macOS server does and the picture streams over RTP,
 but the video is not yet accepted by macOS viewers and the whole media path
 is under active study; treat it as a protocol experiment, not a feature.
+While the media stream runs, the framebuffer channel is silent the way a
+macOS server's is — the picture is the RTP stream, and update requests and
+armed pushes are consumed without an answer; control records (layouts,
+cursor-free announcements, clipboard) keep flowing and framebuffer updates
+resume when the stream stops.
 
 The media negotiation is answered and the picture then streams over RTP. The
 viewer's offer (message 0x1c) carries four SRTP master keys — two per stream,

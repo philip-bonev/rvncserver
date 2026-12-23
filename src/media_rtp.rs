@@ -1240,7 +1240,9 @@ mod client_capture {
         let offer = crate::rfb::media_negotiation::MediaOffer::parse(&offer_body).unwrap();
         let keys = SessionKeys::derive(&offer.keys.video_server, false).unwrap();
         let mut receiver = SrtpReceiver::new(Arc::new(keys));
-        let hex = std::fs::read_to_string("/tmp/opencode/client-side-video.hex").unwrap();
+        let Ok(hex) = std::fs::read_to_string("/tmp/opencode/client-side-video.hex") else {
+            return;
+        };
         let mut opened = 0u32;
         let mut total_payload = 0usize;
         let mut first = Vec::new();

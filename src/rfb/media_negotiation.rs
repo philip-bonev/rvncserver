@@ -614,16 +614,23 @@ mod tests {
 mod dump_answer {
     use super::*;
 
-    /// Diagnostic: write a real answer for external validation.
+    /// Diagnostic: write real answers for external validation, one per
+    /// canvas geometry (this host, a MacBook Air, a Mac mini).
     #[test]
     fn dump_answer_for_validation() {
-        let answer = MediaAnswer {
-            audio_ssrc: 0xe6ac2a34,
-            video_ssrc: 0xf09175fa,
-            width: 1920,
-            height: 1080,
-            tiles: 4,
-        };
-        std::fs::write("/tmp/opencode/answer.bin", answer.payload()).unwrap();
+        for (width, height) in [(1920, 1080), (2880, 1800), (3840, 1080)] {
+            let answer = MediaAnswer {
+                audio_ssrc: 0xe6ac2a34,
+                video_ssrc: 0xf09175fa,
+                width,
+                height,
+                tiles: 4,
+            };
+            std::fs::write(
+                format!("/tmp/opencode/answer-{width}x{height}.bin"),
+                answer.payload(),
+            )
+            .unwrap();
+        }
     }
 }
